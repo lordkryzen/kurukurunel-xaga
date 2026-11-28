@@ -155,11 +155,45 @@ static void enable_kernel_mpu_handler(struct timer_list *t)
 	enable_kernel_mpu();
 }
 
+static int mt6895_spmi_pmif_mpu_probe(struct platform_device *pdev)
+{
+	void __iomem *base;
+	struct resource *res;
+	u32 mask = 0, enabled;
+	int ret;
+
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pmif_mpu");
+	if (!res || resource_size(res) < 0xb4)
+		return -EINVAL;
+	base = devm_ioremap_resource(&pdev->dev, res);
+	if (IS_ERR(base))
+		return PTR_ERR(base);
+	ret = of_property_read_u32(pdev->dev.of_node,
+				  "mediatek,pmic_all_rgn_en", &mask);
+	if (ret && ret != -EINVAL)
+		return ret;
+	/* MT6895 has one bank; preserve bootloader-enabled protection regions. */
+	enabled = readl(base + 0xb0);
+	if (mask)
+		writel(enabled | mask, base + 0xb0);
+	writel(1, base);
+	enabled = readl(base + 0xb0);
+	if ((enabled & mask) != mask || !(readl(base) & 1))
+		return -EIO;
+	dev_info(&pdev->dev, "MT6895 PMIF MPU enabled: regions=%#x, DT mask=%#x\n",
+		 enabled, mask);
+	return 0;
+}
+
 static int mtk_spmi_pmif_mpu_probe(struct platform_device *pdev)
 {
 	struct pmif_mpu *arb = NULL;
 	struct resource *res;
 	u32 disable_pmif_mpu = 0, mpu_delay_enable_time = 0;
+
+	if (of_device_is_compatible(pdev->dev.of_node,
+				   "mediatek,mt6895-spmi_pmif_mpu"))
+		return mt6895_spmi_pmif_mpu_probe(pdev);
 
 	arb = devm_kzalloc(&pdev->dev, sizeof(*arb), GFP_KERNEL);
 	if (!arb)
