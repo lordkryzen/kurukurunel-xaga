@@ -2,6 +2,11 @@
 set -euo pipefail
 export XAGA_ROOT=$(cd -- "$(dirname -- "$0")" && pwd)
 export ARCH=arm64 LLVM=1 LLVM_IAS=1
+export XAGA_VCP_FIRMWARE=${XAGA_VCP_FIRMWARE:-native}
+case "$XAGA_VCP_FIRMWARE" in
+    native|aristotle) ;;
+    *) echo "XAGA_VCP_FIRMWARE must be native or aristotle" >&2; exit 2 ;;
+esac
 export CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
 export KBUILD_BUILD_USER=${KBUILD_BUILD_USER:-lordkryzen}
 export KBUILD_BUILD_HOST=${KBUILD_BUILD_HOST:-kurukurunel}
