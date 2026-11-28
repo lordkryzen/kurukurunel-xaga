@@ -33,12 +33,17 @@ struct emi_slb {
 
 	/* debugging log for EMI MPU violation */
 	char *vio_msg;
-	unsigned int in_msg_dump;
+	atomic_t in_msg_dump;
+	struct work_struct work;
 
 };
 
-/* global pointer for exported functions */
-static struct emi_slb *global_emi_slb;
+static bool emislb_range_valid(resource_size_t bytes, u32 offset, u32 words)
+{
+	return bytes >= sizeof(u32) && IS_ALIGNED(offset, sizeof(u32)) &&
+		words && offset <= bytes - sizeof(u32) &&
+		words <= (bytes - offset) / sizeof(u32);
+}
 
 static void set_regs(
 	struct reg_info_t *reg_list, unsigned int reg_cnt,
@@ -74,16 +79,21 @@ static void emislb_vio_dump(struct work_struct *work)
 {
 	struct emi_slb *slb;
 
-	slb = global_emi_slb;
+	slb = container_of(work, struct emi_slb, work);
 	if (!slb)
 		return;
 
 	if (slb->vio_msg)
 		aee_kernel_exception("EMISLB", slb->vio_msg);
 
-	slb->in_msg_dump = 0;
+	atomic_set(&slb->in_msg_dump, 0);
 }
-static DECLARE_WORK(emislb_work, emislb_vio_dump);
+static void emislb_cancel_work(void *data)
+{
+	struct emi_slb *slb = data;
+
+	cancel_work_sync(&slb->work);
+}
 
 static irqreturn_t emislb_violation_irq(int irq, void *dev_id)
 {
@@ -94,6 +104,7 @@ static irqreturn_t emislb_violation_irq(int irq, void *dev_id)
 	ssize_t msg_len;
 	int n, nr_vio;
 	bool violation;
+	bool capture = atomic_cmpxchg(&slb->in_msg_dump, 0, 1) == 0;
 
 	nr_vio = 0;
 	msg_len = 0;
@@ -113,8 +124,8 @@ static irqreturn_t emislb_violation_irq(int irq, void *dev_id)
 
 		nr_vio++;
 		for (i = 0; i < slb->dump_cnt; i++)
-			if (msg_len < MTK_EMI_MAX_CMD_LEN) {
-				n = snprintf(slb->vio_msg + msg_len,
+			if (capture && msg_len < MTK_EMI_MAX_CMD_LEN) {
+				n = scnprintf(slb->vio_msg + msg_len,
 					MTK_EMI_MAX_CMD_LEN - msg_len,
 					"%s(%d),%s(%x),%s(%x);\n",
 					"emi", emi_id,
@@ -126,12 +137,13 @@ static irqreturn_t emislb_violation_irq(int irq, void *dev_id)
 		clear_violation(slb, emi_id);
 	}
 
-	if (nr_vio && !slb->in_msg_dump && msg_len) {
+	if (nr_vio && capture && msg_len) {
 		pr_info("%s: %s", __func__, slb->vio_msg);
-		slb->in_msg_dump = 1;
-		schedule_work(&emislb_work);
+		schedule_work(&slb->work);
 	}
 
+	if (capture && !msg_len)
+		atomic_set(&slb->in_msg_dump, 0);
 	return IRQ_HANDLED;
 }
 
@@ -143,151 +155,112 @@ MODULE_DEVICE_TABLE(of, emislb_of_ids);
 
 static int emislb_probe(struct platform_device *pdev)
 {
-	struct device_node *emislb_node = pdev->dev.of_node;
-	struct device_node *emimpu_node =
-		of_parse_phandle(emislb_node, "mediatek,emimpu-reg", 0);
+	struct device *dev = &pdev->dev;
+	struct device_node *node = dev->of_node;
+	struct device_node *mpu;
 	struct emi_slb *slb;
-	struct resource *res;
-	int ret, size, i;
-	unsigned int *dump_list;
+	struct resource mpu_res, *res;
+	u32 *dump;
+	int ret, count, i, j;
 
-	dev_info(&pdev->dev, "driver probed\n");
-
-	if (!emimpu_node) {
-		dev_info(&pdev->dev, "No emi-reg\n");
-		return -ENXIO;
-	}
-
-	slb = devm_kzalloc(&pdev->dev,
-		sizeof(struct emi_slb), GFP_KERNEL);
+	slb = devm_kzalloc(dev, sizeof(*slb), GFP_KERNEL);
 	if (!slb)
 		return -ENOMEM;
-
-	ret = of_property_count_elems_of_size(emislb_node,
-		"reg", sizeof(unsigned int) * 4);
-	if (ret <= 0) {
-		dev_info(&pdev->dev, "No reg\n");
-		return -ENXIO;
-	}
-	slb->emi_slb_cnt = (unsigned int)ret;
-
-	slb->emi_slb_base = devm_kmalloc_array(&pdev->dev,
-		slb->emi_slb_cnt, sizeof(phys_addr_t), GFP_KERNEL);
-	if (!slb->emi_slb_base)
-		return -ENOMEM;
-
-	slb->emi_mpu_base = devm_kmalloc_array(&pdev->dev,
-		slb->emi_slb_cnt, sizeof(phys_addr_t), GFP_KERNEL);
-	if (!(slb->emi_mpu_base))
-		return -ENOMEM;
-
-	for (i = 0; i < slb->emi_slb_cnt; i++) {
-		slb->emi_mpu_base[i] = of_iomap(emimpu_node, i);
-		if (IS_ERR(slb->emi_mpu_base[i])) {
-			dev_info(&pdev->dev, "Failed to map EMI%d CEN base\n",
-				i);
-			return -EIO;
-		}
-		res = platform_get_resource(pdev, IORESOURCE_MEM, i);
-		slb->emi_slb_base[i] =
-			devm_ioremap_resource(&pdev->dev, res);
-		if (IS_ERR(slb->emi_slb_base[i])) {
-			dev_info(&pdev->dev, "Failed to map EMI%d SLB base\n",
-				i);
-			return -EIO;
-		}
-	}
-//dump
-	size = of_property_count_elems_of_size(emislb_node,
-		"dump", sizeof(char));
-	if (size <= 0) {
-		dev_info(&pdev->dev, "No dump\n");
-		return -ENXIO;
-	}
-	dump_list = devm_kmalloc(&pdev->dev, size, GFP_KERNEL);
-	if (!dump_list)
-		return -ENOMEM;
-	size >>= 2;
-	slb->dump_cnt = size;
-	ret = of_property_read_u32_array(emislb_node, "dump",
-		dump_list, size);
-	if (ret) {
-		dev_info(&pdev->dev, "No dump\n");
-		return -ENXIO;
-	}
-	slb->dump_reg = devm_kmalloc(&pdev->dev,
-		size * sizeof(struct reg_info_t), GFP_KERNEL);
-	if (!(slb->dump_reg))
-		return -ENOMEM;
-	for (i = 0; i < slb->dump_cnt; i++) {
-		slb->dump_reg[i].offset = dump_list[i];
-		slb->dump_reg[i].value = 0;
-		slb->dump_reg[i].leng = 0;
-	}
-//dump end
-//clear
-	size = of_property_count_elems_of_size(emislb_node,
-		"clear", sizeof(char));
-	if (size <= 0) {
-		dev_info(&pdev->dev, "No clear\n");
-		return  -ENXIO;
-	}
-	slb->clear_reg = devm_kmalloc(&pdev->dev,
-		size, GFP_KERNEL);
-	if (!(slb->clear_reg))
-		return -ENOMEM;
-	slb->clear_reg_cnt = size / sizeof(struct reg_info_t);
-	size >>= 2;
-	ret = of_property_read_u32_array(emislb_node, "clear",
-		(unsigned int *)(slb->clear_reg), size);
-	if (ret) {
-		dev_info(&pdev->dev, "No clear\n");
-		return -ENXIO;
-	}
-
-//clear end
-	slb->vio_msg = devm_kmalloc(&pdev->dev,
-		MTK_EMI_MAX_CMD_LEN, GFP_KERNEL);
-	if (!(slb->vio_msg))
-		return -ENOMEM;
-
-	global_emi_slb = slb;
-	platform_set_drvdata(pdev, slb);
-
-//irq
-	slb->irq = irq_of_parse_and_map(emislb_node, 0);
-	if (slb->irq == 0) {
-		dev_info(&pdev->dev, "Failed to get irq resource\n");
-		return -ENXIO;
-	}
-	ret = request_irq(slb->irq, (irq_handler_t)emislb_violation_irq,
-		IRQF_TRIGGER_NONE, "emislb", slb);
-	if (ret) {
-		dev_info(&pdev->dev, "Failed to request irq");
+	count = of_property_count_u32_elems(node, "reg");
+	if (count <= 0 || count % 4)
 		return -EINVAL;
+	slb->emi_slb_cnt = count / 4;
+	slb->emi_slb_base = devm_kcalloc(dev, slb->emi_slb_cnt,
+					 sizeof(*slb->emi_slb_base), GFP_KERNEL);
+	slb->emi_mpu_base = devm_kcalloc(dev, slb->emi_slb_cnt,
+					 sizeof(*slb->emi_mpu_base), GFP_KERNEL);
+	if (!slb->emi_slb_base || !slb->emi_mpu_base)
+		return -ENOMEM;
+	count = of_property_count_u32_elems(node, "dump");
+	if (count <= 0)
+		return -EINVAL;
+	slb->dump_cnt = count;
+	dump = devm_kcalloc(dev, count, sizeof(*dump), GFP_KERNEL);
+	slb->dump_reg = devm_kcalloc(dev, count, sizeof(*slb->dump_reg), GFP_KERNEL);
+	if (!dump || !slb->dump_reg)
+		return -ENOMEM;
+	ret = of_property_read_u32_array(node, "dump", dump, count);
+	if (ret)
+		return ret;
+	for (i = 0; i < count; i++)
+		slb->dump_reg[i].offset = dump[i];
+	count = of_property_count_u32_elems(node, "clear");
+	if (count <= 0 || count % 3)
+		return -EINVAL;
+	static_assert(sizeof(struct reg_info_t) == 3 * sizeof(u32));
+	slb->clear_reg_cnt = count / 3;
+	slb->clear_reg = devm_kcalloc(dev, slb->clear_reg_cnt,
+					 sizeof(*slb->clear_reg), GFP_KERNEL);
+	if (!slb->clear_reg)
+		return -ENOMEM;
+	ret = of_property_read_u32_array(node, "clear", (u32 *)slb->clear_reg, count);
+	if (ret)
+		return ret;
+	mpu = of_parse_phandle(node, "mediatek,emimpu-reg", 0);
+	if (!mpu)
+		return -ENODEV;
+	for (i = 0; i < slb->emi_slb_cnt; i++) {
+		res = platform_get_resource(pdev, IORESOURCE_MEM, i);
+		ret = of_address_to_resource(mpu, i, &mpu_res);
+		if (!res || ret) {
+			ret = ret ? ret : -EINVAL;
+			goto put_node;
+		}
+		for (j = 0; j < slb->dump_cnt; j++)
+			if (!emislb_range_valid(resource_size(res), dump[j], 1)) {
+				ret = -EINVAL;
+				goto put_node;
+			}
+		for (j = 0; j < slb->clear_reg_cnt; j++)
+			if (!emislb_range_valid(resource_size(&mpu_res),
+					slb->clear_reg[j].offset, slb->clear_reg[j].leng)) {
+				ret = -EINVAL;
+				goto put_node;
+			}
+		slb->emi_slb_base[i] = devm_ioremap_resource(dev, res);
+		if (IS_ERR(slb->emi_slb_base[i])) {
+			ret = PTR_ERR(slb->emi_slb_base[i]);
+			goto put_node;
+		}
+		/* The MPU driver also owns this shared register bank. */
+		slb->emi_mpu_base[i] = devm_ioremap(dev, mpu_res.start, resource_size(&mpu_res));
+		if (!slb->emi_mpu_base[i]) {
+			ret = -ENOMEM;
+			goto put_node;
+		}
 	}
-//irq end
-	devm_kfree(&pdev->dev, dump_list);
-
+	of_node_put(mpu);
+	slb->vio_msg = devm_kzalloc(dev, MTK_EMI_MAX_CMD_LEN, GFP_KERNEL);
+	if (!slb->vio_msg)
+		return -ENOMEM;
+	INIT_WORK(&slb->work, emislb_vio_dump);
+	atomic_set(&slb->in_msg_dump, 0);
+	/* IRQ devres is newer: stop delivery before cancelling the worker. */
+	ret = devm_add_action_or_reset(dev, emislb_cancel_work, slb);
+	if (ret)
+		return ret;
+	ret = platform_get_irq(pdev, 0);
+	if (ret < 0)
+		return ret;
+	slb->irq = ret;
+	ret = devm_request_irq(dev, slb->irq, emislb_violation_irq, 0, "emislb", slb);
+	if (ret)
+		return ret;
+	platform_set_drvdata(pdev, slb);
+	dev_info(dev, "EMI SLB monitor ready: %u banks, irq %u\n", slb->emi_slb_cnt, slb->irq);
 	return 0;
-}
-
-static void emislb_remove(struct platform_device *pdev)
-{
-	struct emi_slb *slb = platform_get_drvdata(pdev);
-
-	dev_info(&pdev->dev, "driver removed\n");
-
-	free_irq(slb->irq, slb);
-
-	flush_work(&emislb_work);
-
-	global_emi_slb = NULL;
+put_node:
+	of_node_put(mpu);
+	return ret;
 }
 
 static struct platform_driver emislb_driver = {
 	.probe = emislb_probe,
-	.remove = emislb_remove,
 	.driver = {
 		.name = "emislb_driver",
 		.owner = THIS_MODULE,

@@ -12,4 +12,4 @@ obj-m += fm/ vow/ vow-audio/
 
 obj-$(CONFIG_MI_THERMAL_INTERFACE) += mi-thermal-interface/
 
-obj-m += mtk-ssc/
+obj-m += mtk-ssc/ emi-slb/
