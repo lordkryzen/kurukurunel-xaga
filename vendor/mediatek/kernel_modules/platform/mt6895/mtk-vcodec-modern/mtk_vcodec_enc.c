@@ -22,10 +22,26 @@
 #include "mtk_vcodec_enc_pm.h"
 #include "mtk_vcodec_enc_pm_plat.h"
 #include "venc_drv_if.h"
+#include "mtk_vcodec_avc_hq.h"
 
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
 #include "vcp_status.h"
 #endif
+
+static int mtk_venc_select_quality(struct mtk_vcodec_ctx *ctx, int requested)
+{
+ const struct mtk_q_data *src = &ctx->q_data[MTK_Q_DATA_SRC];
+ int selected;
+
+ selected = mtk_venc_avc_quality(ctx->dev->platform,
+     ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc == V4L2_PIX_FMT_H264,
+     ctx->enc_params.svp_mode != 0, src->visible_width, src->visible_height,
+     requested);
+ if (selected != requested)
+  mtk_v4l2_debug(0, "MT6895 AVC HQ reconstruction workaround: %ux%u quality %d -> %d",
+                src->visible_width, src->visible_height, requested, selected);
+ return selected;
+}
 
 #define MTK_VENC_MIN_W  160U
 #define MTK_VENC_MIN_H  128U
@@ -1677,7 +1693,7 @@ static void mtk_venc_set_param(struct mtk_vcodec_ctx *ctx,
 	param->b_qp = enc_params->b_qp;
 	param->svp_mode = enc_params->svp_mode;
 	param->tsvc = enc_params->tsvc;
-	param->highquality = enc_params->highquality;
+	param->highquality = mtk_venc_select_quality(ctx, enc_params->highquality);
 	param->dummynal = enc_params->dummynal;
 	param->lowlatencywfd = enc_params->lowlatencywfd;
 	param->slice_count = enc_params->slice_count;
@@ -3554,7 +3570,7 @@ static int mtk_venc_param_change(struct mtk_vcodec_ctx *ctx)
 	}
 
 	if (!ret && mtkbuf->param_change & MTK_ENCODE_PARAM_HIGHQUALITY) {
-		enc_prm.highquality = mtkbuf->enc_params.highquality;
+		enc_prm.highquality = mtk_venc_select_quality(ctx, mtkbuf->enc_params.highquality);
 		mtk_v4l2_debug(1, "[%d] idx=%d, enable highquality=%d",
 			ctx->id, mtkbuf->vb.vb2_buf.index, mtkbuf->enc_params.highquality);
 		ret |= venc_if_set_param(ctx, VENC_SET_PARAM_ENABLE_HIGHQUALITY, &enc_prm);
