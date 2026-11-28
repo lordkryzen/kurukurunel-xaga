@@ -313,3 +313,4 @@ mi_memory_monitor.ko
 mi_thermal_interface.ko
 mtk-ssc.ko
 emi-slb.ko
+mtk-vmm-spm.ko
