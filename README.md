@@ -16,6 +16,18 @@ The kernel and vendor-compatible module filenames are staged in `out/dist/`.
 Output is written to `out/`; set `OUT_DIR` to use another directory.
 `./build.sh kernel`, `./build.sh modules`, and `./build.sh dtbs` build each component separately.
 
+The default VCP profile uses xaga firmware. For Aristotle Android 16 VCP firmware,
+build the matching host and codec drivers with:
+
+```sh
+XAGA_VCP_FIRMWARE=aristotle OUT_DIR=out-aristotle JOBS=8 ./build.sh
+```
+
+Keep that firmware, the module set and the vendor startup configuration together.
+The Aristotle profile replaces the native VCP bridge and codec modules; it does
+not flash firmware. Its MT6895 encoder interface has one global QP range rather
+than separate I/P/B ranges.
+
 Licenses and copyright notices are retained in their respective source trees.
 
 The XGF estimator uses the pinned MiCode LLVM bitcode object included under its
@@ -28,6 +40,12 @@ adapter. Upstream attribution, revision and checksum accompany that input.
 > The vendor image has been heavily modified, particularly around the display and graphics stack. This includes changes to AIDL Composer and Allocator, PQ, DisplayFeature, and other components designed to work together with this kernel.
 >
 > Using this kernel with the stock vendor or another vendor image is likely to cause problems, ranging from broken graphics or a blank display to bootloops. Other vendor configurations are not supported.
+
+## Firmware from Aristotle
+
+- `gpueb.img`
+- `sspm.img`
+- `vcp.img`
 
 ## Known bugs
 
