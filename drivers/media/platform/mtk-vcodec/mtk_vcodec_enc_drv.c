@@ -715,7 +715,9 @@ static int mtk_vcodec_enc_probe(struct platform_device *pdev)
 	dev->enc_cnt = 0;
 
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
-	venc_vcp_probe(dev);
+	ret = venc_vcp_probe(dev);
+	if (ret)
+		goto err_enc_ctx_init;
 
 	ret = of_property_read_u32(pdev->dev.of_node, "venc-power-in-vcp", &value);
 	dev->power_in_vcp = (ret == 0 && value);

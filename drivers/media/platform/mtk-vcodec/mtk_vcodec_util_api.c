@@ -80,6 +80,7 @@ int mtk_vcodec_set_task_priority(struct task_struct *task, int prio)
 			if (sched_setscheduler_nocheck(task, SCHED_FIFO, &param) != 0)
 				return -EINVAL;
 		} else {
+			param.sched_priority = 0;
 			if (sched_setscheduler_nocheck(task, SCHED_NORMAL, &param) != 0)
 				return -EINVAL;
 			set_user_nice(task, prio - DEFAULT_PRIO); // -120

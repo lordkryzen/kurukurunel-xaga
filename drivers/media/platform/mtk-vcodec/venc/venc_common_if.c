@@ -452,6 +452,14 @@ static int venc_set_param(unsigned long handle,
 	case VENC_SET_PARAM_ENC:
 		if (inst->vsi == NULL)
 			return -EINVAL;
+#ifdef MTK_VCODEC_MT6895_FIRMWARE
+		/* Distinct P/B bounds cannot be represented by this firmware's pair. */
+		if ((enc_prm->p_max_qp != -1 && enc_prm->p_max_qp != enc_prm->i_max_qp) ||
+		    (enc_prm->b_max_qp != -1 && enc_prm->b_max_qp != enc_prm->i_max_qp) ||
+		    (enc_prm->p_min_qp != -1 && enc_prm->p_min_qp != enc_prm->i_min_qp) ||
+		    (enc_prm->b_min_qp != -1 && enc_prm->b_min_qp != enc_prm->i_min_qp))
+			return -EOPNOTSUPP;
+#endif
 		inst->vsi->config.input_fourcc = enc_prm->input_yuv_fmt;
 		inst->vsi->config.bitrate = enc_prm->bitrate;
 		inst->vsi->config.pic_w = enc_prm->width;
@@ -487,10 +495,12 @@ static int venc_set_param(unsigned long handle,
 		inst->vsi->config.highquality = enc_prm->highquality;
 		inst->vsi->config.i_max_qp = enc_prm->i_max_qp;
 		inst->vsi->config.i_min_qp = enc_prm->i_min_qp;
+#ifndef MTK_VCODEC_MT6895_FIRMWARE
 		inst->vsi->config.p_max_qp = enc_prm->p_max_qp;
 		inst->vsi->config.p_min_qp = enc_prm->p_min_qp;
 		inst->vsi->config.b_max_qp = enc_prm->b_max_qp;
 		inst->vsi->config.b_min_qp = enc_prm->b_min_qp;
+#endif
 		inst->vsi->config.i_p_qp_delta = enc_prm->ip_qpdelta;
 		inst->vsi->config.qp_control_mode = enc_prm->qp_control_mode;
 		inst->vsi->config.frame_level_qp = enc_prm->framelvl_qp;

@@ -953,6 +953,11 @@ struct mtk_vcodec_dev {
 	struct mtk_vcodec_msgq worker_mq;
 	struct task_struct *worker_thread;
 	struct task_struct *ipi_recv_task;
+	struct mtk_ipi_device *registered_ipidev;
+	bool ipi_registered;
+	bool ipi_notifier_registered;
+	bool ipi_queue_initialized;
+	bool ipi_closing;
 
 	int dec_irq[MTK_VDEC_IRQ_NUM];
 	int enc_irq[MTK_VENC_HW_NUM];

@@ -744,7 +744,9 @@ static int mtk_vcodec_dec_probe(struct platform_device *pdev)
 	dev->smmu_enabled = smmu_v3_enabled();
 
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
-	vdec_vcp_probe(dev);
+	ret = vdec_vcp_probe(dev);
+	if (ret)
+		goto err_dec_ctx_init;
 
 	ret = of_property_read_u32(pdev->dev.of_node, "vdec-power-in-vcp", &value);
 	dev->power_in_vcp = (ret == 0 && value);

@@ -535,10 +535,12 @@ struct venc_vcu_config {
 	__u32 tsvc;
 	__s32 i_max_qp;
 	__s32 i_min_qp;
+#ifndef MTK_VCODEC_MT6895_FIRMWARE
 	__s32 p_max_qp;
 	__s32 p_min_qp;
 	__s32 b_max_qp;
 	__s32 b_min_qp;
+#endif
 	__u32 i_p_qp_delta;
 	__u32 qp_control_mode;
 	__u32 frame_level_qp;
@@ -696,6 +698,16 @@ struct venc_vsi {
 	__u32 hw_proc_cnt_for_smi_monitor[MTK_VENC_HW_NUM];
 	__u32 hw_proc_time_for_smi_monitor[MTK_VENC_HW_NUM];
 };
+
+#ifdef MTK_VCODEC_MT6895_FIRMWARE
+/* MT6895 VCP firmware uses one QP pair before the remaining shared fields. */
+static_assert(sizeof(struct venc_vcu_config) == 0x21c);
+static_assert(offsetof(struct venc_vsi, config.color_desc) == 0xe4);
+static_assert(offsetof(struct venc_vsi, list_free) == 0x240);
+static_assert(offsetof(struct venc_vsi, venc.venc_bs_va) == 0xae0);
+static_assert(offsetof(struct venc_vsi, sync_mode) == 0xb28);
+static_assert(offsetof(struct venc_vsi, query_encode_param) == 0xb2c);
+#endif
 
 struct venc_common_vsi {
 	__u8 config_data[VENC_CONFIG_LENGTH];

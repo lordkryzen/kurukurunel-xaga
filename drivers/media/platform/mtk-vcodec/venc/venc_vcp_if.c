@@ -30,6 +30,7 @@
 #endif
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
 #include "vcp_status.h"
+#include "mtk_vcodec_firmware_ids.h"
 #endif
 #include "mtk_irq_mon.h"
 
@@ -135,10 +136,22 @@ static struct device *get_dev_by_mem_type(struct venc_inst *inst, struct vcodec_
 }
 
 
+static bool venc_ring_valid(const struct ring_input_list *list)
+{
+	return list->count >= 0 && list->count <= VENC_MAX_FB_NUM &&
+		list->read_idx >= 0 && list->read_idx < VENC_MAX_FB_NUM &&
+		list->write_idx >= 0 && list->write_idx < VENC_MAX_FB_NUM;
+}
+
 static void venc_get_bs_list(struct venc_inst *inst)
 {
 	struct ring_input_list *src_list = &inst->vsi->list_free;
 	struct ring_input_list *dst_list = &inst->list_free;
+
+	if (!venc_ring_valid(src_list) || !venc_ring_valid(dst_list)) {
+		mtk_vcodec_err(inst, "invalid encoder shared ring");
+		return;
+	}
 
 	while (src_list->read_idx != src_list->write_idx) {
 
@@ -461,7 +474,8 @@ static void handle_enc_waitisr_msg(struct venc_vcu_inst *vcu,
 	msg->irq_status = ctx->irq_status;
 	msg->timeout = timeout;
 }
-static int check_codec_id(struct venc_vcu_ipi_msg_common *msg, unsigned int fmt)
+static int check_codec_id(struct venc_vcu_ipi_msg_common *msg, unsigned int fmt,
+		const char *platform)
 {
 	int codec_id = 0, ret = 0;
 
@@ -488,6 +502,8 @@ static int check_codec_id(struct venc_vcu_ipi_msg_common *msg, unsigned int fmt)
 		pr_info("%s fourcc not supported", __func__);
 		break;
 	}
+
+	codec_id = mtk_vcodec_firmware_id(platform, codec_id, true);
 
 	if (codec_id == 0) {
 		mtk_v4l2_err("[error] venc unsupported fourcc\n");
@@ -583,7 +599,9 @@ int vcp_enc_ipi_handler(void *arg)
 			venc_vcp_free_mq_node(dev, mq_node);
 
 		mq_node = NULL;
-		ret = wait_event_interruptible(dev->mq.wq, atomic_read(&dev->mq.cnt) > 0);
+		ret = wait_event_interruptible(dev->mq.wq, atomic_read(&dev->mq.cnt) > 0 || kthread_should_stop());
+		if (kthread_should_stop())
+			break;
 		if (ret < 0) {
 			mtk_v4l2_debug(0, "wait event return %d (suspending %d)\n",
 				ret, atomic_read(&dev->mq.cnt));
@@ -797,7 +815,8 @@ return_venc_ipi_ack:
 			break;
 		case VCU_IPIMSG_ENC_CHECK_CODEC_ID:
 		{
-			if (check_codec_id(msg, ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc) == 0)
+			if (check_codec_id(msg, ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc,
+				ctx->dev->platform) == 0)
 				msg->status = 0;
 			else
 				msg->status = -1;
@@ -833,6 +852,8 @@ return_venc_ipi_ack:
 		mtk_vcodec_debug(vcu, "- id=%X", msg->msg_id);
 		mutex_unlock(&ctx->ipi_use_lock);
 	} while (!kthread_should_stop());
+	if (mq_node)
+		venc_vcp_free_mq_node(dev, mq_node);
 	mtk_v4l2_debug_leave();
 
 	return ret;
@@ -846,6 +867,11 @@ static int venc_vcp_ipi_isr(unsigned int id, void *prdata, void *data, unsigned 
 	struct mtk_vcodec_msg_node *mq_node;
 	unsigned long flags;
 
+	if (!dev || !data || len < sizeof(struct share_obj) ||
+	    READ_ONCE(dev->ipi_closing))
+		return -EINVAL;
+	if (obj->len > sizeof(obj->share_buf) || obj->len < sizeof(*msg))
+		return -EMSGSIZE;
 	irq_log_store();
 	msg = (struct venc_vcu_ipi_msg_common *)obj->share_buf;
 
@@ -1167,69 +1193,85 @@ static int vcp_venc_notify_callback(struct notifier_block *this,
 	return NOTIFY_DONE;
 }
 
-void venc_vcp_probe(struct mtk_vcodec_dev *dev)
+static void venc_vcp_drain_queue(struct mtk_vcodec_dev *dev)
 {
-	int ret, i;
-	struct mtk_vcodec_msg_node *mq_node;
-	struct mtk_ipi_device *ipidev;
+	struct mtk_vcodec_msg_node *node, *next;
+	LIST_HEAD(dispose);
+	unsigned long flags;
 
-	mtk_v4l2_debug_enter();
-	INIT_LIST_HEAD(&dev->mq.head);
-	spin_lock_init(&dev->mq.lock);
-	init_waitqueue_head(&dev->mq.wq);
+	spin_lock_irqsave(&dev->mq.lock, flags);
+	list_splice_init(&dev->mq.head, &dispose);
+	list_splice_init(&dev->mq.nodes, &dispose);
 	atomic_set(&dev->mq.cnt, 0);
-
-	INIT_LIST_HEAD(&dev->mq.nodes);
-	for (i = 0; i < MTK_VCODEC_MAX_MQ_NODE_CNT; i++) {
-		mq_node = vzalloc(sizeof(struct mtk_vcodec_msg_node));
-		if (mq_node)
-			list_add(&mq_node->list, &dev->mq.nodes);
-		else
-			mtk_v4l2_err("mq_node %d vzalloc fail", i);
+	spin_unlock_irqrestore(&dev->mq.lock, flags);
+	list_for_each_entry_safe(node, next, &dispose, list) {
+		list_del(&node->list);
+		vfree(node);
 	}
-
-	if (!VCU_FPTR(vcu_load_firmware))
-		mtk_vcodec_vcp |= 1 << MTK_INST_ENCODER;
-
-	ipidev = vcp_get_ipidev(VENC_FEATURE_ID);
-	if (!ipidev)
-		mtk_v4l2_err("vcp_get_ipidev(VENC_FEATURE_ID) get NULL, can't register ipi");
-	else {
-		ret = mtk_ipi_register(ipidev, IPI_IN_VENC_0, venc_vcp_ipi_isr, dev, &dev->enc_ipi_data);
-		if (ret)
-			mtk_v4l2_debug(0, " ipi_register, ret %d\n", ret);
-	}
-
-	dev->ipi_recv_task = kthread_run(vcp_enc_ipi_handler, dev, "venc_ipi_recv");
-
-	dev->vcp_notify.notifier_call = vcp_venc_notify_callback;
-	dev->vcp_notify.priority = 1;
-	vcp_A_register_notify_ex(VENC_FEATURE_ID, &dev->vcp_notify);
-
-	mtk_v4l2_debug_leave();
 }
 
 void venc_vcp_remove(struct mtk_vcodec_dev *dev)
 {
-	int timeout = 0;
-	struct mtk_vcodec_msg_node *mq_node, *next;
-	unsigned long flags;
-
-	while (atomic_read(&dev->mq.cnt)) {
-		timeout++;
-		mdelay(1);
-		if (timeout > VCP_SYNC_TIMEOUT_MS) {
-			mtk_v4l2_err("wait msgq empty timeout\n");
-			break;
-		}
+	if (!dev->ipi_queue_initialized)
+		return;
+	WRITE_ONCE(dev->ipi_closing, true);
+	if (dev->ipi_registered) {
+		mtk_ipi_unregister(dev->registered_ipidev, IPI_IN_VENC_0);
+		dev->ipi_registered = false;
 	}
-
-	spin_lock_irqsave(&dev->mq.lock, flags);
-	list_for_each_entry_safe(mq_node, next, &dev->mq.nodes, list) {
-		list_del(&(mq_node->list));
-		vfree(mq_node);
+	if (dev->ipi_notifier_registered) {
+		vcp_A_unregister_notify_ex(VENC_FEATURE_ID, &dev->vcp_notify);
+		dev->ipi_notifier_registered = false;
 	}
-	spin_unlock_irqrestore(&dev->mq.lock, flags);
+	if (dev->ipi_recv_task) {
+		kthread_stop(dev->ipi_recv_task);
+		dev->ipi_recv_task = NULL;
+	}
+	venc_vcp_drain_queue(dev);
+	dev->registered_ipidev = NULL;
+	dev->ipi_queue_initialized = false;
+}
+
+int venc_vcp_probe(struct mtk_vcodec_dev *dev)
+{
+	struct mtk_vcodec_msg_node *node;
+	struct mtk_ipi_device *ipidev;
+	int ret, i;
+
+	INIT_LIST_HEAD(&dev->mq.head);
+	INIT_LIST_HEAD(&dev->mq.nodes);
+	spin_lock_init(&dev->mq.lock);
+	init_waitqueue_head(&dev->mq.wq);
+	atomic_set(&dev->mq.cnt, 0);
+	dev->ipi_queue_initialized = true;
+	dev->ipi_closing = false;
+	for (i = 0; i < MTK_VCODEC_MAX_MQ_NODE_CNT; i++) {
+		node = vzalloc(sizeof(*node));
+		if (!node) { ret = -ENOMEM; goto fail; }
+		list_add(&node->list, &dev->mq.nodes);
+	}
+	ipidev = vcp_get_ipidev(VENC_FEATURE_ID);
+	if (!ipidev) { ret = -EPROBE_DEFER; goto fail; }
+	dev->registered_ipidev = ipidev;
+	dev->ipi_recv_task = kthread_run(vcp_enc_ipi_handler, dev, "venc_ipi_recv");
+	if (IS_ERR(dev->ipi_recv_task)) {
+		ret = PTR_ERR(dev->ipi_recv_task);
+		dev->ipi_recv_task = NULL;
+		goto fail;
+	}
+	ret = mtk_ipi_register(ipidev, IPI_IN_VENC_0, venc_vcp_ipi_isr, dev,
+			       &dev->enc_ipi_data);
+	if (ret) { ret = ret < 0 ? ret : -EIO; goto fail; }
+	dev->ipi_registered = true;
+	dev->vcp_notify.notifier_call = vcp_venc_notify_callback;
+	dev->vcp_notify.priority = 1;
+	vcp_A_register_notify_ex(VENC_FEATURE_ID, &dev->vcp_notify);
+	dev->ipi_notifier_registered = true;
+	mtk_vcodec_vcp |= BIT(MTK_INST_ENCODER);
+	return 0;
+fail:
+	venc_vcp_remove(dev);
+	return ret;
 }
 
 static unsigned int venc_h265_get_profile(struct venc_inst *inst,
@@ -1788,17 +1830,13 @@ static void venc_get_free_buffers(struct venc_inst *inst,
 			     struct ring_input_list *list,
 			     struct venc_done_result *pResult)
 {
-	if (list->count < 0 || list->count >= VENC_MAX_FB_NUM) {
-		mtk_vcodec_err(inst, "list count %d invalid ! (write_idx %d, read_idx %d)",
+	memset(pResult, 0, sizeof(*pResult));
+	if (!venc_ring_valid(list)) {
+		mtk_vcodec_err(inst, "invalid shared ring: count %d write %d read %d",
 			list->count, list->write_idx, list->read_idx);
-		if (list->write_idx < 0 || list->write_idx >= VENC_MAX_FB_NUM ||
-		    list->read_idx < 0  || list->read_idx >= VENC_MAX_FB_NUM)
-			list->write_idx = list->read_idx = 0;
-		if (list->write_idx >= list->read_idx)
-			list->count = list->write_idx - list->read_idx;
-		else
-			list->count = list->write_idx + VENC_MAX_FB_NUM - list->read_idx;
+		return;
 	}
+
 	if (list->count == 0) {
 		mtk_vcodec_debug(inst, "there is no free buffers");
 		pResult->bs_va = 0;
@@ -2207,6 +2245,14 @@ static int venc_vcp_set_param(unsigned long handle,
 	case VENC_SET_PARAM_ENC:
 		if (inst->vsi == NULL)
 			return -EINVAL;
+#ifdef MTK_VCODEC_MT6895_FIRMWARE
+		/* Distinct P/B bounds cannot be represented by this firmware's pair. */
+		if ((enc_prm->p_max_qp != -1 && enc_prm->p_max_qp != enc_prm->i_max_qp) ||
+		    (enc_prm->b_max_qp != -1 && enc_prm->b_max_qp != enc_prm->i_max_qp) ||
+		    (enc_prm->p_min_qp != -1 && enc_prm->p_min_qp != enc_prm->i_min_qp) ||
+		    (enc_prm->b_min_qp != -1 && enc_prm->b_min_qp != enc_prm->i_min_qp))
+			return -EOPNOTSUPP;
+#endif
 
 		inst->vsi->config.input_fourcc = enc_prm->input_yuv_fmt;
 		inst->vsi->config.bitrate = enc_prm->bitrate;
@@ -2237,10 +2283,12 @@ static int venc_vcp_set_param(unsigned long handle,
 		inst->vsi->config.highquality = enc_prm->highquality;
 		inst->vsi->config.i_max_qp = enc_prm->i_max_qp;
 		inst->vsi->config.i_min_qp = enc_prm->i_min_qp;
+#ifndef MTK_VCODEC_MT6895_FIRMWARE
 		inst->vsi->config.p_max_qp = enc_prm->p_max_qp;
 		inst->vsi->config.p_min_qp = enc_prm->p_min_qp;
 		inst->vsi->config.b_max_qp = enc_prm->b_max_qp;
 		inst->vsi->config.b_min_qp = enc_prm->b_min_qp;
+#endif
 		inst->vsi->config.i_p_qp_delta = enc_prm->ip_qpdelta;
 		inst->vsi->config.qp_control_mode = enc_prm->qp_control_mode;
 		inst->vsi->config.frame_level_qp = enc_prm->framelvl_qp;

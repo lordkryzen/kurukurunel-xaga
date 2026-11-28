@@ -116,7 +116,7 @@ int mtk_vcodec_dec_ctrls_setup(struct mtk_vcodec_ctx *ctx);
 void mtk_vdec_check_alive_work(struct work_struct *work);
 
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
-void vdec_vcp_probe(struct mtk_vcodec_dev *dev);
+int vdec_vcp_probe(struct mtk_vcodec_dev *dev);
 void vdec_vcp_remove(struct mtk_vcodec_dev *dev);
 #endif
 

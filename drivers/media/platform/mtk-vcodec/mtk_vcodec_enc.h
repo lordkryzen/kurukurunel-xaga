@@ -58,7 +58,7 @@ void mtk_vcodec_enc_set_default_params(struct mtk_vcodec_ctx *ctx);
 int mtk_vcodec_enc_set_config_data(struct mtk_vcodec_ctx *ctx, char *data);
 
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
-void venc_vcp_probe(struct mtk_vcodec_dev *dev);
+int venc_vcp_probe(struct mtk_vcodec_dev *dev);
 void venc_vcp_remove(struct mtk_vcodec_dev *dev);
 #endif
 
