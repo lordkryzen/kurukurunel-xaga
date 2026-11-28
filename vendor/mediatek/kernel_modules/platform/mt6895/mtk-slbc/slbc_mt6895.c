@@ -63,9 +63,6 @@ static u32 slbc_pmu_3;
 static u32 slbc_pmu_4;
 static u32 slbc_pmu_5;
 static u32 slbc_pmu_6;
-static u32 slbc_sspm_major_ver;
-static u32 slbc_sspm_minor_ver;
-static u32 slbc_sspm_patch_ver;
 static int debug_level;
 static int uid_ref[UID_MAX];
 static int slbc_mic_num = 3;
@@ -113,7 +110,9 @@ u32 slbc_sram_read(u32 offset)
 	if (!slbc_sram_enable)
 		return 0;
 
-	if (!slbc->sram_vaddr || offset >= slbc->regsize)
+	if (!slbc || !slbc->sram_vaddr || slbc->regsize < sizeof(u32) ||
+	    !IS_ALIGNED(offset, sizeof(u32)) ||
+	    offset > slbc->regsize - sizeof(u32))
 		return 0;
 
 	/* pr_info("#@# %s(%d) regs 0x%x 0%x\n", __func__, __LINE__, slbc->regs, offset); */
@@ -130,7 +129,9 @@ void slbc_sram_write(u32 offset, u32 val)
 	if (!slbc_sram_enable)
 		return;
 
-	if (!slbc->sram_vaddr || offset >= slbc->regsize)
+	if (!slbc || !slbc->sram_vaddr || slbc->regsize < sizeof(u32) ||
+	    !IS_ALIGNED(offset, sizeof(u32)) ||
+	    offset > slbc->regsize - sizeof(u32))
 		return;
 
 	/* pr_info("#@# %s(%d) regs 0x%x 0%x\n", __func__, __LINE__, slbc->regs, offset); */
@@ -239,7 +240,7 @@ static int slbc_request_buffer(struct slbc_data *d)
 
 	/* slbc_debug_log("%s: TP_BUFFER\n", __func__); */
 
-	if (uid <= UID_ZERO || uid > UID_MAX)
+	if (uid <= UID_ZERO || uid >= UID_MAX)
 		d->config = NULL;
 	else {
 		sid = slbc_get_sid_by_uid((enum slbc_uid)uid);
@@ -314,6 +315,19 @@ int slbc_request(struct slbc_data *d)
 	int ret = 0;
 	int sid;
 	u64 begin, val;
+
+	if (!d || d->uid <= UID_ZERO || d->uid >= UID_MAX ||
+	    d->type < TP_BUFFER || d->type > TP_ACP)
+		return -EINVAL;
+	if (!slbc_enable)
+		return -ENODEV;
+	if (d->type == TP_BUFFER &&
+	    slbc_get_sid_by_uid(d->uid) == SID_NOT_FOUND)
+		return -EID_WRONG;
+#if !IS_ENABLED(CONFIG_MTK_L3C_PART)
+	if (d->type == TP_ACP)
+		return -EOPNOTSUPP;
+#endif
 
 	begin = ktime_get_ns();
 
@@ -431,6 +445,19 @@ int slbc_release(struct slbc_data *d)
 {
 	int ret = 0;
 	u64 begin, val;
+
+	if (!d || d->uid <= UID_ZERO || d->uid >= UID_MAX ||
+	    d->type < TP_BUFFER || d->type > TP_ACP)
+		return -EINVAL;
+	if (!slbc_enable)
+		return -ENODEV;
+	if (d->type == TP_BUFFER &&
+	    slbc_get_sid_by_uid(d->uid) == SID_NOT_FOUND)
+		return -EID_WRONG;
+#if !IS_ENABLED(CONFIG_MTK_L3C_PART)
+	if (d->type == TP_ACP)
+		return -EOPNOTSUPP;
+#endif
 
 	begin = ktime_get_ns();
 
@@ -677,7 +704,7 @@ static int dbg_slbc_proc_show(struct seq_file *m, void *v)
 	}
 #endif /* CONFIG_MTK_SLBC_IPI */
 
-	seq_printf(m, "slbc_version: v%u.%u.%u\n", slbc_sspm_major_ver, slbc_sspm_minor_ver, slbc_sspm_patch_ver);
+	seq_puts(m, "slbc_transport: SLBC_CTRL\n");
 	seq_printf(m, "slbc_enable %x\n", slbc_enable);
 	seq_printf(m, "slb_disable %x\n", slb_disable);
 	seq_printf(m, "slc_disable %x\n", slc_disable);
@@ -961,11 +988,16 @@ static int slbc_probe(struct platform_device *pdev)
 			slbc_enable);
 #endif /* ENABLE_SLBC */
 
+	if (!node)
+		return -ENODEV;
 	ret = of_property_read_u32_array(node, "reg", reg, 4);
+	of_node_put(node);
+	if (!ret && (reg[0] || reg[2] || reg[3] != 0x100))
+		ret = -EINVAL;
 	if (ret < 0) {
 		slbc_sram_enable = 0;
-
-		pr_info("slbc of_property_read_u32_array ERR : %d\n", ret);
+		slbc_enable = 0;
+		return ret;
 	} else {
 
 		slbc->regs = (void *)(long)reg[1];
@@ -973,10 +1005,11 @@ static int slbc_probe(struct platform_device *pdev)
 		slbc->sram_vaddr = (void __iomem *) devm_memremap(dev,
 				(resource_size_t)reg[1], slbc->regsize,
 				MEMREMAP_WT);
-		if (IS_ERR(slbc->sram_vaddr)) {
+		if (IS_ERR_OR_NULL(slbc->sram_vaddr)) {
 			slbc_sram_enable = 0;
 
-			dev_notice(dev, "slbc could not ioremap resource for memory\n");
+			slbc_enable = 0;
+			return -ENOMEM;
 		} else {
 			slbc_sram_enable = 1;
 
@@ -1000,8 +1033,9 @@ static int slbc_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	if (drv)
-		slbc->slbc_qos_latency = drv->states[2].exit_latency - 10;
+	if (drv && drv->state_count > 2)
+		slbc->slbc_qos_latency =
+			max_t(unsigned int, drv->states[2].exit_latency, 10) - 10;
 	else
 		slbc->slbc_qos_latency = 300;
 	pr_info("slbc_qos_latency %dus\n", slbc->slbc_qos_latency);
@@ -1009,13 +1043,16 @@ static int slbc_probe(struct platform_device *pdev)
 	cpu_latency_qos_add_request(&slbc_qos_request,
 			PM_QOS_DEFAULT_VALUE);
 
+	if (slbc_enable) {
+		ret = slbc_sspm_enable(slbc_enable);
+		if (ret) {
+			slbc_enable = 0;
+			cpu_latency_qos_remove_request(&slbc_qos_request);
+			return ret;
+		}
+	}
 	slbc_register_ipi_ops(&ipi_ops);
 	slbc_register_common_ops(&common_ops);
-
-	if (slbc_enable) {
-		slbc_sspm_enable(slbc_enable);
-		slbc_get_sspm_ver(&slbc_sspm_major_ver, &slbc_sspm_minor_ver, &slbc_sspm_patch_ver);
-	}
 
 	return 0;
 }

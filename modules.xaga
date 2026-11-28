@@ -219,6 +219,7 @@ mtk_qos.ko
 mtk_rpmsg_mbox.ko
 mtk_sec_heap.ko
 mtk_slbc.ko
+mtk-slbc-mt6895.ko
 mtk_sync.ko
 mtk_tinysys_ipi.ko
 mtk_vmm_regulator.ko

@@ -71,13 +71,15 @@ int slbc_sspm_enable(int enable)
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_SCMI)
 	struct slbc_ipi_data slbc_ipi_d;
 	struct scmi_tinysys_slbc_ctrl_status rvalue = {0};
+	int ret;
 
 	pr_info("#@# %s(%d) enable %d\n", __func__, __LINE__, enable);
 
 	memset(&slbc_ipi_d, 0, sizeof(slbc_ipi_d));
 	slbc_ipi_d.cmd = IPI_SLBC_ENABLE;
 	slbc_ipi_d.arg1 = enable;
-	return slbc_scmi_ctrl(&slbc_ipi_d, &rvalue);
+	ret = slbc_scmi_ctrl(&slbc_ipi_d, &rvalue);
+	return ret ? ret : (s32)rvalue.ret;
 #else
 	return 0;
 #endif /* CONFIG_MTK_TINYSYS_SCMI */
@@ -526,6 +528,9 @@ int _slbc_request_cache_scmi(void *ptr)
 	struct scmi_tinysys_slbc_ctrl_status rvalue = {0};
 	int ret = 0;
 
+	if (!d || d->uid <= UID_ZERO || d->uid >= UID_MAX || d->type != TP_CACHE)
+		return -EINVAL;
+
 	memset(&slbc_ipi_d, 0, sizeof(slbc_ipi_d));
 	slbc_ipi_d.cmd = IPI_SLBC_CACHE_REQUEST_FROM_AP;
 	slbc_ipi_d.arg1 = d->uid;
@@ -562,6 +567,9 @@ int _slbc_release_cache_scmi(void *ptr)
 	struct slbc_data *d = (struct slbc_data *)ptr;
 	struct scmi_tinysys_slbc_ctrl_status rvalue = {0};
 	int ret = 0;
+
+	if (!d || d->uid <= UID_ZERO || d->uid >= UID_MAX || d->type != TP_CACHE)
+		return -EINVAL;
 
 	memset(&slbc_ipi_d, 0, sizeof(slbc_ipi_d));
 	slbc_ipi_d.cmd = IPI_SLBC_CACHE_RELEASE_FROM_AP;
@@ -600,6 +608,9 @@ int _slbc_buffer_status_scmi(void *ptr)
 	struct scmi_tinysys_slbc_ctrl_status rvalue = {0};
 	int ret = 0;
 
+	if (!d || d->uid <= UID_ZERO || d->uid >= UID_MAX || d->type != TP_BUFFER)
+		return -EINVAL;
+
 	memset(&slbc_ipi_d, 0, sizeof(slbc_ipi_d));
 	slbc_ipi_d.cmd = IPI_SLBC_BUFFER_STATUS;
 	slbc_ipi_d.arg1 = d->uid;
@@ -634,6 +645,9 @@ int _slbc_request_buffer_scmi(void *ptr)
 	struct slbc_data *d = (struct slbc_data *)ptr;
 	struct scmi_tinysys_slbc_ctrl_status rvalue = {0};
 	int ret = 0;
+
+	if (!d || d->uid <= UID_ZERO || d->uid >= UID_MAX || d->type != TP_BUFFER)
+		return -EINVAL;
 
 	memset(&slbc_ipi_d, 0, sizeof(slbc_ipi_d));
 	slbc_ipi_d.cmd = IPI_SLBC_BUFFER_REQUEST_FROM_AP;
@@ -672,6 +686,9 @@ int _slbc_release_buffer_scmi(void *ptr)
 	struct slbc_data *d = (struct slbc_data *)ptr;
 	struct scmi_tinysys_slbc_ctrl_status rvalue = {0};
 	int ret = 0;
+
+	if (!d || d->uid <= UID_ZERO || d->uid >= UID_MAX || d->type != TP_BUFFER)
+		return -EINVAL;
 
 	memset(&slbc_ipi_d, 0, sizeof(slbc_ipi_d));
 	slbc_ipi_d.cmd = IPI_SLBC_BUFFER_RELEASE_FROM_AP;
@@ -851,8 +868,10 @@ int slbc_scmi_ctrl(void *buffer, void *ptr)
 	struct slbc_ipi_data *slbc_ipi_d = buffer;
 	struct scmi_tinysys_slbc_ctrl_status *rvalue = ptr;
 
-	if (slbc_sspm_ready != 1) {
-		ret = -1;
+	if (!buffer || !ptr)
+		return -EINVAL;
+	if (slbc_sspm_ready != 1 || !_tinfo || !_tinfo->ph) {
+		ret = -ENODEV;
 		pr_info("slbc scmi not ready, skip cmd=%d\n", slbc_ipi_d->cmd);
 		goto error;
 	}
@@ -926,7 +945,8 @@ error:
 int slbc_scmi_init(void)
 {
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_SCMI)
-	unsigned int ret;
+	int ret;
+	struct scmi_tinysys_slbc_ctrl_status version = {0};
 
 	_tinfo = get_scmi_tinysys_info();
 
@@ -944,6 +964,13 @@ int slbc_scmi_init(void)
 	}
 	pr_info("#@# %s(%d) scmi_slbc_id %d\n",
 			__func__, __LINE__, scmi_slbc_id);
+
+	ret = scmi_tinysys_slbc_ctrl(_tinfo->ph, IPI_SLBC_SSPM_VER,
+				   0, 0, 0, 0, &version);
+	if (ret || version.ret || version.slbc_resv1 != 2)
+		return ret ? ret : -EOPNOTSUPP;
+	pr_info("SLBC firmware interface %u.%u.%u\n", version.slbc_resv1,
+		version.slbc_resv2, version.slbc_resv3);
 
 	scmi_tinysys_register_event_notifier(scmi_slbc_id,
 			(f_handler_t)slbc_scmi_handler);
