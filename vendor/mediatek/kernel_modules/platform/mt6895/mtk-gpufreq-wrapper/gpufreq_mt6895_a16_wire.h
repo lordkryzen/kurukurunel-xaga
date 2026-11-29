@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* MT6895 OS3.0.5 Android16: offsets verified against the matching donor KO.
- * Do not cast this region to either generic gpufreq_shared_status structure.
- */
+
+
+
 #ifndef GPUFREQ_MT6895_A16_WIRE_H
 #define GPUFREQ_MT6895_A16_WIRE_H
 #define A16_SHARED_SIZE 16384U
@@ -10,7 +10,7 @@
 #define A16_WORKING_STACK 0xb0cU
 #define A16_ROW_BYTES 24U
 
-/* Caller supplies an immutable CPU snapshot, never an MMIO pointer. */
+
 static inline int a16_u32(const unsigned char *b, unsigned int size,
     unsigned int offset, unsigned int *out)
 {
@@ -37,7 +37,7 @@ static inline int a16_validate_snapshot(const unsigned char *b, unsigned int siz
             for (col = 0; col < 6; col++) {
                 if (a16_u32(b, size, offset + row * A16_ROW_BYTES + col * 4, &value))
                     return -ERANGE;
-                /* Ordinary xaga operating envelope, not signed test OPPs. */
+
                 if (!col && (!value || value > (domain ? 852000U : 950000U) ||
                     value >= previous)) return -ERANGE;
                 if (!col) previous = value;

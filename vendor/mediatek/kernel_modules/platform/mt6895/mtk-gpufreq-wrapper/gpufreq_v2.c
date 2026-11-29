@@ -89,7 +89,7 @@ static struct gpufreq_platform_fp *gpufreq_fp;
 static struct gpuppm_platform_fp *gpuppm_fp;
 static struct gpufreq_ipi_data g_recv_msg;
 static struct gpufreq_shared_status *g_shared_status;
-/* Never cast firmware's legacy region as the native shared-status structure. */
+
 static void __iomem *g_legacy_status;
 static struct gpufreq_legacy_memory g_legacy_memory;
 static struct gpufreq_legacy_ipi g_legacy_reply;
@@ -128,7 +128,7 @@ static u32 a16_read(unsigned int offset)
     return readl(g_a16_status + offset);
 }
 
-/* Executed under the common polling-mailbox lock. Never use legacy opcodes. */
+
 static int gpufreq_a16_transaction(struct gpufreq_ipi_data request)
 {
     int ret;
@@ -169,7 +169,7 @@ static int gpufreq_a16_transaction(struct gpufreq_ipi_data request)
     ret = mtk_ipi_send_compl(get_gpueb_ipidev(), g_ipi_channel, IPI_SEND_POLLING,
         &request, sizeof(request) / sizeof(u32), IPI_TIMEOUT_MS);
     if (ret != IPI_ACTION_DONE) {
-        /* Completion is uncertain: no retry, fallback power sequence or debug SMC. */
+
         g_a16_fault = ret < 0 ? ret : -EIO;
         return g_a16_fault;
     }
@@ -218,7 +218,7 @@ static int gpufreq_a16_gpueb_init(void)
                 output[col] = value;
             }
         }
-        /* Independently verify synchronous response union before publishing ready. */
+
         memset(&request, 0, sizeof(request));
         request.cmd_id = CMD_GET_FREQ_BY_IDX;
         request.target = domain ? TARGET_STACK : TARGET_GPU;
@@ -253,7 +253,7 @@ static int gpufreq_legacy_transaction(const struct gpufreq_ipi_data *request)
 	struct gpufreq_ipi_data reply;
 	int ret;
 
-	/* Caller holds the existing polling-IPI serialization lock. */
+
 	lockdep_assert_held(&gpufreq_ipi_lock);
 	ret = gpufreq_legacy_encode(request, &g_legacy_memory, &message);
 	if (ret)
@@ -285,16 +285,16 @@ static int gpufreq_legacy_debug_query(u32 command, u32 target)
 		return ret;
 	if (g_legacy_reply.command && g_legacy_reply.command != command)
 		return -EPROTO;
-	/* Stock status/debug-info refreshes publish shared memory and only
-	 * check transport completion; unlike table fetches, no result payload.
-	 */
+
+
+
 	return command <= 9 ? 0 : g_legacy_reply.payload.value;
 }
 
-/* Debug payload belongs to the firmware and is shared between both targets.
- * Copy it while holding the same mailbox lock as the query; never return a
- * pointer into firmware scratch, or substitute a requested clock for a meter.
- */
+
+
+
+
 static int gpufreq_legacy_debug_snapshot(u32 target,
 	struct gpufreq_legacy_debug_opp *output)
 {
@@ -317,9 +317,9 @@ static int gpufreq_legacy_debug_snapshot(u32 target,
 	return ret;
 }
 
-/* Initial, private snapshots become immutable after the complete set passes.
- * The firmware retains ownership of live voltage/OPP policy and debug scratch.
- */
+
+
+
 static int gpufreq_legacy_load_tables(void)
 {
 	unsigned long flags;
@@ -349,11 +349,11 @@ static int gpufreq_legacy_load_tables(void)
 			struct gpufreq_opp_info *table = kind ? g_legacy_signed[index] :
 				g_legacy_working[index];
 
-			/* Like the stock debug frontend outside explicit test mode,
-			 * CMD_GET_SIGNED_TABLE exposes only working_count rows.
-			 * signed_count includes test-only rows which are not written
-			 * to scratch in normal mode (40 exposed vs 42 nominal).
-			 */
+
+
+
+
+
 			count = info->working_count;
 			if (count > (g_legacy_memory.size - 0x400) / sizeof(struct gpufreq_legacy_opp))
 				return -ERANGE;
@@ -578,7 +578,7 @@ unsigned int gpufreq_get_dvfs_state(void)
 	if (g_legacy_firmware) {
 		unsigned int state;
 
-		/* An incompatible fixed state conservatively disables native DVFS. */
+
 		if (gpufreq_legacy_dvfs_state(legacy_status_read(dvfs_state), &state))
 			return DVFS_DISABLE;
 		return state;
@@ -672,7 +672,7 @@ EXPORT_SYMBOL(gpufreq_get_checker_result);
  ***********************************************************************************/
 void gpufreq_dump_infra_status(void)
 {
-	if (g_a16_firmware) return; /* Generic GPR dump exceeds this SoC resource. */
+	if (g_a16_firmware) return;
 	gpueb_dump_status(NULL, NULL, 0);
 	gpufreq_dump_shared_status(NULL, NULL, 0);
 	gpufreq_dump_external_status(NULL, NULL, 0);
@@ -689,7 +689,7 @@ EXPORT_SYMBOL(gpufreq_dump_infra_status);
  ***********************************************************************************/
 void gpufreq_dump_infra_status_logbuffer(char *log_buf, int *log_len, int log_size)
 {
-	if (g_a16_firmware) return; /* Generic GPR dump exceeds this SoC resource. */
+	if (g_a16_firmware) return;
 	gpueb_dump_status(log_buf, log_len, log_size);
 	gpufreq_dump_shared_status(log_buf, log_len, log_size);
 	gpufreq_dump_external_status(log_buf, log_len, log_size);
@@ -746,7 +746,7 @@ unsigned int gpufreq_get_cur_out_freq(enum gpufreq_target target)
     }
 	unsigned int freq = 0;
 
-	/* No legacy PRBC/clock-output metric; zero means unavailable. */
+
 	if (g_legacy_firmware)
 		return 0;
 
@@ -780,7 +780,7 @@ unsigned int gpufreq_get_cur_avg_freq(enum gpufreq_target target)
     }
 	unsigned int freq = 0;
 
-	/* No legacy PRBC/clock-output metric; zero means unavailable. */
+
 	if (g_legacy_firmware)
 		return 0;
 
@@ -1252,7 +1252,7 @@ int gpufreq_get_cur_temperature(void)
 	if (g_a16_firmware) return (s32)a16_read(0x30);
 	int temper = -274;
 
-	/* Legacy debug temperature_compensation is a policy flag, not Celsius. */
+
 	if (g_legacy_firmware)
 		return temper;
 
@@ -1768,9 +1768,9 @@ int gpufreq_update_debug_opp_info(void)
 	if (g_legacy_firmware) {
 		struct gpufreq_legacy_debug_opp snapshot;
 
-		/* Validate/refresh only the firmware-owned snapshot. The native
-		 * debug module must not interpret the legacy shared layout.
-		 */
+
+
+
 		ret = gpufreq_legacy_debug_snapshot(TARGET_GPU, &snapshot);
 		if (!ret && g_dual_buck)
 			ret = gpufreq_legacy_debug_snapshot(TARGET_STACK, &snapshot);
@@ -2344,11 +2344,11 @@ static void gpufreq_init_external_callback(void)
 	};
 #endif /* CONFIG_MTK_PBM */
 
-	/* These legacy HAL/PBM/devapc registries expose raw function pointers,
-	 * with no owner lease or unregister-and-drain API. Retain this module
-	 * once callbacks escape; a reboot is required to replace the provider.
-	 * Merely clearing the pointers at remove cannot drain existing callers.
-	 */
+
+
+
+
+
 	if (g_legacy_firmware) {
 		mutex_lock(&gpufreq_callback_lock);
 		if (!g_legacy_callbacks_pinned) {
@@ -2681,9 +2681,9 @@ done:
 	return ret;
 }
 
-/* Firmware provider clients retain their module symbol dependencies.
- * Sysfs unbind is suppressed: runtime client hot-unplug is not supported.
- */
+
+
+
 static void gpufreq_wrapper_pdrv_remove(struct platform_device *pdev)
 {
 	thermal_unregister_gpu_frequency_provider(&gpufreq_thermal_provider);

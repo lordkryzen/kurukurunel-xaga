@@ -2,7 +2,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #ifndef GPUFREQ_FIRMWARE_H
 #define GPUFREQ_FIRMWARE_H
-/* Firmware protocol generation, not GPU DDK or hardware generation. */
+
 enum gpufreq_firmware_abi {
 	GPUFREQ_FIRMWARE_UNAVAILABLE,
 	GPUFREQ_FIRMWARE_LEGACY,
@@ -10,7 +10,7 @@ enum gpufreq_firmware_abi {
 	GPUFREQ_FIRMWARE_AP,
 };
 enum gpufreq_firmware_abi gpufreq_get_firmware_abi(void);
-/* Distinct wire profile; original public enum and its symbol CRC stay fixed. */
+
 #define GPUFREQ_FIRMWARE_MT6895_A16 ((enum gpufreq_firmware_abi)4)
 static inline bool gpufreq_separate_mt6895_domains(void)
 {

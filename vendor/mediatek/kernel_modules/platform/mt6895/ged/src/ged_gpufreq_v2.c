@@ -476,9 +476,9 @@ int ged_get_sc_freq_by_virt_opp(int oppidx)
 
 int ged_get_top_freq_by_virt_opp(int oppidx)
 {
-	/* Legacy TOP indices and STACK indices are independent (6 vs 40).
-	 * Async virtual TOP tables require a different firmware policy ABI.
-	 */
+
+
+
 	if (gpufreq_separate_mt6895_domains()) {
 		if (oppidx < 0 || oppidx >= g_working_top_oppnum || !g_working_top_table)
 			return 0;
