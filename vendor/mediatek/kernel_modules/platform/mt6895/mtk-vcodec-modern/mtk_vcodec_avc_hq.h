@@ -4,7 +4,7 @@
 
 /* MT6895 AVC HQ reconstruction drifts outside the validated size ranges.
  * Keep the requested AVC profile and rate control; select normal quality only
- * for affected large frames. The firmware HQ defect remains unresolved.
+ * for affected large frames. The underlying HQ reconstruction fault remains unresolved.
  */
 static inline int mtk_venc_avc_quality(const char *platform, bool avc, bool secure,
                                      unsigned int width, unsigned int height,
