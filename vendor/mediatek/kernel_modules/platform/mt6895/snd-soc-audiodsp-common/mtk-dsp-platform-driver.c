@@ -6,6 +6,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
 #include <linux/string.h>
+#include <linux/slab.h>
 #include <sound/soc.h>
 #include <audio_task_manager.h>
 #include <linux/spinlock.h>
@@ -797,14 +798,15 @@ static int mtk_dsp_manage_copybuf(bool action,
 			return ENOSYS;
 		if (dsp_mep->dsp_copy_buf != NULL)
 			return ENOSYS;
-		dsp_mep->dsp_copy_buf = kzalloc(size, GFP_KERNEL);
-		if (!dsp_mep)
+		/* This CPU-only staging buffer does not need contiguous pages. */
+		dsp_mep->dsp_copy_buf = kvzalloc(size, GFP_KERNEL);
+		if (!dsp_mep->dsp_copy_buf)
 			return -ENOMEM;
 		//pr_info("%s size = %u\n,", __func__, size);
 	} else {
 		if (dsp_mep->dsp_copy_buf == NULL)
 			return ENOSYS;
-		kfree(dsp_mep->dsp_copy_buf);
+		kvfree(dsp_mep->dsp_copy_buf);
 		dsp_mep->dsp_copy_buf = NULL;
 		//pr_info("%s free dsp_copy_buf\n", __func__);
 	}
