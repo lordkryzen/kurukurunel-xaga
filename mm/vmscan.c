@@ -2370,11 +2370,14 @@ static void prepare_scan_control(pg_data_t *pgdat, struct scan_control *sc)
 	target_lruvec = mem_cgroup_lruvec(sc->target_mem_cgroup, pgdat);
 
 	/*
-	 * Flush the memory cgroup stats in rate-limited way as we don't need
-	 * most accurate stats here. We may switch to regular stats flushing
-	 * in the future once it is cheap enough.
+	 * Cgroup reclaim needs current LRU counts to age anonymous pages.
+	 * An unrelated recent flush must not hide this cgroup's updates.
+	 * Keep the rate limit for global reclaim.
 	 */
-	mem_cgroup_flush_stats_ratelimited(sc->target_mem_cgroup);
+	if (cgroup_reclaim(sc))
+		mem_cgroup_flush_stats(sc->target_mem_cgroup);
+	else
+		mem_cgroup_flush_stats_ratelimited(NULL);
 
 	/*
 	 * Determine the scan balance between anon and file LRUs.
