@@ -14,6 +14,7 @@
 #include <linux/seq_file.h>
 #include <linux/unaligned.h>
 #include <ufs/ufshcd.h>
+#include <ufs/error-history.h>
 #include <scsi/scsi_cmnd.h>
 #include <scsi/scsi_device.h>
 #include <scsi/scsi_host.h>
@@ -450,32 +451,13 @@ static ssize_t dump_string_desc_serial_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(dump_string_desc_serial);
 
-static const char *memory_error_reason(unsigned int event, u32 value)
-{
-	switch (event) {
-	case UFS_EVT_AUTO_HIBERN8_ERR: return "auto_hibern8_err\n";
-	case UFS_EVT_FATAL_ERR: return "fatal_err\n";
-	case UFS_EVT_LINK_STARTUP_FAIL:
-		return value ? "link_startup_fail\n" : "link_startup_fail_not_present\n";
-	case UFS_EVT_RESUME_ERR: return "ufs_resume_fail\n";
-	case UFS_EVT_SUSPEND_ERR: return "ufs_suspend_fail\n";
-	case UFS_EVT_WL_SUSP_ERR: return "wlun_suspend_fail\n";
-	case UFS_EVT_WL_RES_ERR: return "wlun_resume_fail\n";
-	case UFS_EVT_HOST_RESET: return "host_reset\n";
-	case UFS_EVT_ABORT: return "task_abort\n";
-	default: return NULL;
-	}
-}
-
 static ssize_t error_report(char *buf, bool reasons)
 {
-	struct error_entry { u64 time; const char *reason; } newest[10] = { 0 };
+	struct ufs_error_snapshot snapshot;
 	struct device *dev;
 	struct ufs_hba *hba;
-	unsigned long flags;
-	u64 count = 0;
-	unsigned int i, j, k, n;
-	ssize_t used = 0;
+	unsigned int i;
+	ssize_t used;
 
 	dev = bus_find_device(&platform_bus_type, NULL, NULL, match_ufs_host);
 	if (!dev)
@@ -486,33 +468,19 @@ static ssize_t error_report(char *buf, bool reasons)
 		used = -ENODEV;
 		goto out;
 	}
-	spin_lock_irqsave(hba->host->host_lock, flags);
-	for (i = 0; i < UFS_EVT_CNT; i++) {
-		const struct ufs_event_hist *event = &hba->ufs_stats.event[i];
+	used = ufshcd_get_error_history(hba, &snapshot);
+	if (used)
+		goto out;
+	if (!reasons) {
+		used = sysfs_emit(buf, "%llu\n", snapshot.count);
+	} else {
+		for (i = 0; i < snapshot.nr_entries; i++) {
+			const char *reason = ufshcd_error_reason_name(snapshot.entries[i].reason);
 
-		if (!memory_error_reason(i, 1))
-			continue;
-		count = count > U64_MAX - event->cnt ? U64_MAX : count + event->cnt;
-		for (j = 0; j < UFS_EVENT_HIST_LENGTH; j++) {
-			if (!event->tstamp[j])
-				continue;
-			for (k = 0; k < ARRAY_SIZE(newest); k++) {
-				if (newest[k].time >= event->tstamp[j])
-					continue;
-				for (n = ARRAY_SIZE(newest) - 1; n > k; n--)
-					newest[n] = newest[n - 1];
-				newest[k].time = event->tstamp[j];
-				newest[k].reason = memory_error_reason(i, event->val[j]);
-				break;
-			}
+			if (reason)
+				used += sysfs_emit_at(buf, used, "%s", reason);
 		}
 	}
-	spin_unlock_irqrestore(hba->host->host_lock, flags);
-	if (!reasons)
-		used = sysfs_emit(buf, "%llu\n", count);
-	else
-		for (i = 0; i < ARRAY_SIZE(newest) && newest[i].reason; i++)
-			used += sysfs_emit_at(buf, used, "%s", newest[i].reason);
 out:
 	device_unlock(dev);
 	put_device(dev);

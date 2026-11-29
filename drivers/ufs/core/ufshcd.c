@@ -29,6 +29,7 @@
 #include <scsi/scsi_driver.h>
 #include <scsi/scsi_eh.h>
 #include <ufs/ufs.h>
+#include <ufs/error-history.h>
 #include "ufshcd-priv.h"
 #include <ufs/ufs_quirks.h>
 #include <ufs/unipro.h>
@@ -2613,6 +2614,8 @@ ufshcd_wait_for_uic_cmd(struct ufs_hba *hba, struct uic_command *uic_cmd)
 	hba->active_uic_cmd = NULL;
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 
+	if (ret)
+		ufshcd_record_error(hba, UFS_ERROR_UIC_COMMAND, ret);
 	trace_android_vh_ufs_wait_for_uic_cmd(hba, uic_cmd, ret);
 	return ret;
 }
@@ -3297,6 +3300,8 @@ retry:
 			if (ufshcd_clear_cmd(hba, lrbp->task_tag) == 0)
 				err = -EAGAIN;
 			hba->dev_cmd.complete = NULL;
+			if (err)
+				ufshcd_record_error(hba, UFS_ERROR_DEVICE_COMMAND, err);
 			return err;
 		}
 
@@ -3349,6 +3354,8 @@ retry:
 		}
 	}
 
+	if (err)
+		ufshcd_record_error(hba, UFS_ERROR_DEVICE_COMMAND, err);
 	return err;
 }
 
@@ -4441,6 +4448,8 @@ out:
 out_unlock:
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 	mutex_unlock(&hba->uic_cmd_mutex);
+	if (ret)
+		ufshcd_record_error(hba, UFS_ERROR_UIC_POWER, ret);
 
 	return ret;
 }
@@ -4560,10 +4569,11 @@ int ufshcd_uic_hibern8_enter(struct ufs_hba *hba)
 	trace_ufshcd_profile_hibern8(hba, "enter",
 			     ktime_to_us(ktime_sub(ktime_get(), start)), ret);
 
-	if (ret)
+	if (ret) {
+		ufshcd_record_error(hba, UFS_ERROR_HIBERN8_ENTER, ret);
 		dev_err(hba->dev, "%s: hibern8 enter failed. ret = %d\n",
 			__func__, ret);
-	else
+	} else
 		ufshcd_vops_hibern8_notify(hba, UIC_CMD_DME_HIBER_ENTER,
 								POST_CHANGE);
 
@@ -4586,6 +4596,7 @@ int ufshcd_uic_hibern8_exit(struct ufs_hba *hba)
 			     ktime_to_us(ktime_sub(ktime_get(), start)), ret);
 
 	if (ret) {
+		ufshcd_record_error(hba, UFS_ERROR_HIBERN8_EXIT, ret);
 		dev_err(hba->dev, "%s: hibern8 exit failed. ret = %d\n",
 			__func__, ret);
 	} else {
@@ -4786,6 +4797,7 @@ static int ufshcd_change_power_mode(struct ufs_hba *hba,
 			| pwr_mode->pwr_tx);
 
 	if (ret) {
+		ufshcd_record_error(hba, UFS_ERROR_POWER_MODE, ret);
 		dev_err(hba->dev,
 			"%s: power mode change failed %d\n", __func__, ret);
 	} else {
@@ -5088,6 +5100,7 @@ void ufshcd_update_evt_hist(struct ufs_hba *hba, u32 id, u32 val)
 	if (id >= UFS_EVT_CNT)
 		return;
 
+	ufshcd_record_event_error(hba, id, val);
 	e = &hba->ufs_stats.event[id];
 	e->val[e->pos] = val;
 	e->tstamp[e->pos] = local_clock();
@@ -5591,6 +5604,8 @@ ufshcd_transfer_rsp_status(struct ufs_hba *hba, struct ufshcd_lrb *lrbp,
 	    (host_byte(result) != DID_REQUEUE) && !hba->silence_err_logs)
 		ufshcd_print_tr(hba, lrbp->task_tag, true);
 
+	if (host_byte(result) == DID_ERROR || host_byte(result) == DID_ABORT)
+		ufshcd_record_error(hba, UFS_ERROR_TRANSFER_RESPONSE, result);
 	trace_android_vh_ufs_transfer_rsp_status(hba, lrbp, cqe, result);
 	return result;
 }
@@ -6717,6 +6732,7 @@ static void ufshcd_err_handler(struct work_struct *work)
 	int pmc_err;
 
 	hba = container_of(work, struct ufs_hba, eh_work);
+	ufshcd_record_error(hba, UFS_ERROR_HANDLER, hba->saved_err);
 
 	dev_info(hba->dev,
 		 "%s started; HBA state %s; powered %d; shutting down %d; saved_err = %d; saved_uic_err = %d; force_reset = %d%s\n",
@@ -9794,6 +9810,8 @@ static int ufshcd_link_state_transition(struct ufs_hba *hba,
 	}
 
 out:
+	if (ret && req_link_state == UIC_LINK_OFF_STATE)
+		ufshcd_record_error(hba, UFS_ERROR_LINK_OFF, ret);
 	return ret;
 }
 
@@ -10285,6 +10303,7 @@ static int ufshcd_suspend(struct ufs_hba *hba)
 	ret = ufshcd_setup_clocks(hba, false);
 	if (ret) {
 		ufshcd_enable_irq(hba);
+		ufshcd_record_error(hba, UFS_ERROR_SUSPEND, ret);
 		return ret;
 	}
 	if (ufshcd_is_clkgating_allowed(hba)) {
@@ -10629,6 +10648,7 @@ int ufshcd_alloc_host(struct device *dev, struct ufs_hba **hba_handle)
 	ufshcd_set_sg_entry_size(hba, sizeof(struct ufshcd_sg_entry));
 	INIT_LIST_HEAD(&hba->clk_list_head);
 	spin_lock_init(&hba->outstanding_lock);
+	ufshcd_error_history_init(hba);
 
 	*hba_handle = hba;
 
