@@ -859,6 +859,22 @@ return_venc_ipi_ack:
 	return ret;
 }
 
+static bool venc_vcp_ipi_payload_valid(const struct share_obj *obj)
+{
+	const struct venc_vcu_ipi_msg_common *msg =
+		(const void *)obj->share_buf;
+	size_t minimum = sizeof(*msg);
+
+	/* DEINIT_DONE carries the prefix, without common.codec_id. */
+	if (obj->len > sizeof(obj->share_buf) ||
+	    obj->len < sizeof(struct venc_vcu_ipi_msg_deinit))
+		return false;
+	if (msg->msg_id == VCU_IPIMSG_ENC_DEINIT_DONE)
+		minimum = sizeof(struct venc_vcu_ipi_msg_deinit);
+
+	return obj->len >= minimum;
+}
+
 static int venc_vcp_ipi_isr(unsigned int id, void *prdata, void *data, unsigned int len)
 {
 	struct mtk_vcodec_dev *dev = (struct mtk_vcodec_dev *)prdata;
@@ -870,7 +886,7 @@ static int venc_vcp_ipi_isr(unsigned int id, void *prdata, void *data, unsigned 
 	if (!dev || !data || len < sizeof(struct share_obj) ||
 	    READ_ONCE(dev->ipi_closing))
 		return -EINVAL;
-	if (obj->len > sizeof(obj->share_buf) || obj->len < sizeof(*msg))
+	if (!venc_vcp_ipi_payload_valid(obj))
 		return -EMSGSIZE;
 	irq_log_store();
 	msg = (struct venc_vcu_ipi_msg_common *)obj->share_buf;
