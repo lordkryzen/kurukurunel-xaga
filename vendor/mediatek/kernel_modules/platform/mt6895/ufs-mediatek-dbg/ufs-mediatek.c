@@ -1341,13 +1341,8 @@ static int ufs_mtk_vreg_fix_vcc(struct ufs_hba *hba)
 
 static void ufs_mtk_vreg_fix_vccqx(struct ufs_hba *hba)
 {
-	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
 	struct ufs_vreg_info *info = &hba->vreg_info;
 	struct ufs_vreg **vreg_on, **vreg_off;
-
-	/* Preserve all original board rails for the legacy power sequence. */
-	if (host->legacy_sip)
-		return;
 
 	if (hba->dev_info.wspecversion >= 0x0300) {
 		vreg_on = &info->vccq;
