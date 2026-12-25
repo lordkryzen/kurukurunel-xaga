@@ -4660,11 +4660,14 @@ static s32 cmdq_pkt_flush_async_ex_impl(struct cmdqRecStruct *handle,
 		cmdq_flush_secure_routine(handle);
 #endif
 
+	thread = handle->thread;
 	cmdq_core_replace_v3_instr(handle, handle->thread);
 	if (handle->pkt->cl != client) {
 		CMDQ_LOG("[warn]client not match before flush:0x%p and 0x%p\n",
 			handle->pkt->cl, client);
-		handle->pkt->cl = client;
+		err = cmdq_pkt_set_client(handle->pkt, client);
+		if (err)
+			goto flush_done;
 	}
 	wait_q = &cmdq_wait_queue[(u32)handle->thread];
 	thread = handle->thread;
@@ -4682,6 +4685,7 @@ static s32 cmdq_pkt_flush_async_ex_impl(struct cmdqRecStruct *handle,
 	if (handle->pkt_rb)
 		cmdq_pkt_flush_async(handle->pkt_rb, NULL, NULL);
 #endif
+flush_done:
 	CMDQ_SYSTRACE_END();
 
 	mutex_unlock(&ctx->thread[(u32)thread].thread_mutex);

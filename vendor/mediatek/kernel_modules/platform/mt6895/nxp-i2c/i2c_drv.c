@@ -36,6 +36,9 @@
  */
 
 #include <linux/module.h>
+#include <linux/ktime.h>
+#include <linux/moduleparam.h>
+#include "nfc_hw_presence.h"
 #include <linux/interrupt.h>
 #include <linux/delay.h>
 #include <linux/uaccess.h>
@@ -106,6 +109,52 @@ int i2c_enable_irq(struct nfc_dev *dev)
 	spin_unlock_irqrestore(&dev->i2c_dev.irq_enabled_lock, flags);
 
 	return 0;
+}
+
+static DEFINE_SPINLOCK(hardware_lock);
+static struct nfc_hw_observation hardware_observation;
+static enum nfc_hw_presence hardware_state;
+static unsigned int hardware_sequence;
+
+static int hardware_presence_get(char *buf, const struct kernel_param *kp)
+{
+	static const char * const names[] = { "unknown", "present", "absent" };
+	return scnprintf(buf, PAGE_SIZE, "%s %u\n",
+			names[READ_ONCE(hardware_state)], READ_ONCE(hardware_sequence));
+}
+static const struct kernel_param_ops hardware_presence_ops = {
+	.get = hardware_presence_get,
+};
+module_param_cb(hardware_presence, &hardware_presence_ops, NULL, 0444);
+MODULE_PARM_DESC(hardware_presence, "Observed NFC transport presence and report sequence");
+
+void nfc_presence_power(bool on)
+{
+	unsigned long flags;
+	spin_lock_irqsave(&hardware_lock, flags);
+	nfc_hw_power(&hardware_observation, on, ktime_get_boottime_ns() / NSEC_PER_MSEC);
+	spin_unlock_irqrestore(&hardware_lock, flags);
+}
+
+static void nfc_presence_transfer(int ret,
+				  bool valid_response)
+{
+	unsigned long flags;
+	unsigned int old;
+	bool changed;
+
+	spin_lock_irqsave(&hardware_lock, flags);
+	old = hardware_observation.sequence;
+	nfc_hw_transfer(&hardware_observation, ret, valid_response,
+			ktime_get_boottime_ns() / NSEC_PER_MSEC);
+	changed = old != hardware_observation.sequence;
+	if (changed) {
+		WRITE_ONCE(hardware_state, hardware_observation.state);
+		WRITE_ONCE(hardware_sequence, hardware_observation.sequence);
+	}
+	spin_unlock_irqrestore(&hardware_lock, flags);
+	if (changed)
+		sysfs_notify(&THIS_MODULE->mkobj.kobj, "parameters", "hardware_presence");
 }
 
 static irqreturn_t i2c_irq_handler(int irq, void *dev_id)
@@ -191,6 +240,9 @@ int i2c_read(struct nfc_dev *nfc_dev, char *buf, size_t count, int timeout)
 	memset(buf, 0x00, count);
 	/* Read data */
 	ret = i2c_master_recv(nfc_dev->i2c_dev.client, buf, count);
+	nfc_presence_transfer(ret, ret >= NCI_HDR_LEN &&
+		(((u8)buf[0] & 0xe0) == NCI_RSP ||
+		 ((u8)buf[0] & 0xe0) == 0x60) && !((u8)buf[1] & 0xc0));
 	if (ret <= 0) {
 		pr_err("%s: returned %d\n", __func__, ret);
 		goto err;
@@ -254,6 +306,7 @@ int i2c_write(struct nfc_dev *nfc_dev, const char *buf, size_t count,
 
 	for (retry_cnt = 1; retry_cnt <= max_retry_cnt; retry_cnt++) {
 		ret = i2c_master_send(nfc_dev->i2c_dev.client, buf, count);
+		nfc_presence_transfer(ret, false);
 		if (ret <= 0) {
 			pr_warn("%s: write failed ret(%d), maybe in standby\n",
 				__func__, ret);

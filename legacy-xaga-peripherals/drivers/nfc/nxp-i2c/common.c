@@ -97,6 +97,7 @@ void gpio_set_ven(struct nfc_dev *nfc_dev, int value)
 			ese_cold_reset_release(nfc_dev);
 
 		gpio_set_value(nfc_gpio->ven, value);
+		nfc_presence_power(value);
 		/* hardware dependent delay */
 		usleep_range(NFC_GPIO_SET_WAIT_TIME_US,
 			     NFC_GPIO_SET_WAIT_TIME_US + 100);

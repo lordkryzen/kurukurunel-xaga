@@ -24,6 +24,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/refcount.h>
 #include <linux/slab.h>
+#include <linux/timer.h>
 
 #include "../virt-dma.h"
 
@@ -68,24 +69,23 @@
  * struct mtk_cqdma_vdesc - The struct holding info describing virtual
  *                         descriptor (CVD)
  * @vd:                    An instance for struct virt_dma_desc
- * @len:                   The total data size device wants to move
+ * @len:                   The current hardware transfer size
  * @residue:               The remaining data size device will move
  * @dest:                  The destination address device wants to move to
  * @src:                   The source address device wants to move from
  * @ch:                    The pointer to the corresponding dma channel
  * @node:                  The lise_head struct to build link-list for VDs
- * @parent:                The pointer to the parent CVD
  */
 struct mtk_cqdma_vdesc {
 	struct virt_dma_desc vd;
 	size_t len;
 	size_t residue;
+	bool cancelled;
 	dma_addr_t dest;
 	dma_addr_t src;
 	struct dma_chan *ch;
 
 	struct list_head node;
-	struct mtk_cqdma_vdesc *parent;
 };
 
 /**
@@ -106,6 +106,10 @@ struct mtk_cqdma_pchan {
 	refcount_t refcnt;
 
 	struct tasklet_struct tasklet;
+	struct timer_list watchdog;
+	struct device *dev;
+	unsigned long deadline;
+	bool ready;
 
 	/* lock to protect PC */
 	spinlock_t lock;
@@ -117,13 +121,15 @@ struct mtk_cqdma_pchan {
  * @vc:                    An instance for struct virt_dma_chan
  * @pc:                    The pointer to the underlying PC
  * @issue_completion:	   The wait for all issued descriptors completited
- * @issue_synchronize:	   Bool indicating channel synchronization starts
+ * @completing:             Descriptor owned by the physical completion tasklet
+ * @terminating:            Cancellation is pending synchronization
  */
 struct mtk_cqdma_vchan {
 	struct virt_dma_chan vc;
 	struct mtk_cqdma_pchan *pc;
 	struct completion issue_completion;
-	bool issue_synchronize;
+	struct mtk_cqdma_vdesc *completing;
+	bool terminating;
 };
 
 /**
@@ -230,39 +236,92 @@ static int mtk_cqdma_hard_reset(struct mtk_cqdma_pchan *pc)
 	return mtk_cqdma_poll_engine_done(pc, true);
 }
 
+static void mtk_cqdma_mark_aborted(struct mtk_cqdma_pchan *pc)
+{
+	struct mtk_cqdma_vdesc *cvd;
+
+	cvd = list_first_entry(&pc->queue, struct mtk_cqdma_vdesc, node);
+	cvd->vd.tx_result.result = DMA_TRANS_ABORTED;
+	cvd->vd.tx_result.residue = min_t(size_t, cvd->residue, U32_MAX);
+}
+
+/* All completion sources serialize with engine programming under pc->lock. */
+static void mtk_cqdma_complete_chunk(struct mtk_cqdma_pchan *pc, bool failed)
+{
+	if (failed)
+		mtk_cqdma_mark_aborted(pc);
+	pc->ready = true;
+	tasklet_schedule(&pc->tasklet);
+}
+
+static void mtk_cqdma_watchdog(struct timer_list *timer)
+{
+	struct mtk_cqdma_pchan *pc = from_timer(pc, timer, watchdog);
+	unsigned long flags;
+	bool complete;
+
+	spin_lock_irqsave(&pc->lock, flags);
+	if (list_empty(&pc->queue) || pc->ready ||
+	    time_before(jiffies, pc->deadline))
+		goto out;
+
+	complete = (mtk_dma_read(pc, MTK_CQDMA_INT_FLAG) & MTK_CQDMA_INT_FLAG_BIT) &&
+		   !(mtk_dma_read(pc, MTK_CQDMA_EN) & MTK_CQDMA_EN_BIT);
+	/* A late interrupt after a reset attempt cannot prove a full copy. */
+	if (!complete)
+		mtk_cqdma_mark_aborted(pc);
+	if (!complete && mtk_cqdma_hard_reset(pc)) {
+		/* Hardware still owns the buffers. Retry without publishing them. */
+		dev_err_ratelimited(pc->dev, "CQDMA engine failed to stop\n");
+		pc->deadline = jiffies + HZ;
+		mod_timer(&pc->watchdog, pc->deadline);
+		goto out;
+	}
+	mtk_dma_clr(pc, MTK_CQDMA_INT_FLAG, MTK_CQDMA_INT_FLAG_BIT);
+	mtk_cqdma_complete_chunk(pc, false);
+out:
+	spin_unlock_irqrestore(&pc->lock, flags);
+}
+
 static void mtk_cqdma_start(struct mtk_cqdma_pchan *pc,
 			    struct mtk_cqdma_vdesc *cvd)
 {
-	/* wait for the previous transaction done */
-	if (mtk_cqdma_poll_engine_done(pc, true) < 0)
-		dev_err(cqdma2dev(to_cqdma_dev(cvd->ch)), "cqdma wait transaction timeout\n");
+	if (mtk_cqdma_poll_engine_done(pc, true))
+		goto failed;
 
-	/* warm reset the dma engine for the new transaction */
 	mtk_dma_set(pc, MTK_CQDMA_RESET, MTK_CQDMA_WARM_RST_BIT);
-	if (mtk_cqdma_poll_engine_done(pc, true) < 0)
-		dev_err(cqdma2dev(to_cqdma_dev(cvd->ch)), "cqdma warm reset timeout\n");
+	if (mtk_cqdma_poll_engine_done(pc, true))
+		goto failed;
 
+	mtk_dma_clr(pc, MTK_CQDMA_INT_FLAG, MTK_CQDMA_INT_FLAG_BIT);
+	mtk_dma_set(pc, MTK_CQDMA_INT_EN, MTK_CQDMA_INT_EN_BIT);
 	/* setup the source */
-	mtk_dma_set(pc, MTK_CQDMA_SRC, cvd->src & MTK_CQDMA_ADDR_LIMIT);
+	mtk_dma_write(pc, MTK_CQDMA_SRC, cvd->src & MTK_CQDMA_ADDR_LIMIT);
 #ifdef CONFIG_ARCH_DMA_ADDR_T_64BIT
-	mtk_dma_set(pc, MTK_CQDMA_SRC2, cvd->src >> MTK_CQDMA_ADDR2_SHFIT);
+	mtk_dma_write(pc, MTK_CQDMA_SRC2, cvd->src >> MTK_CQDMA_ADDR2_SHFIT);
 #else
-	mtk_dma_set(pc, MTK_CQDMA_SRC2, 0);
+	mtk_dma_write(pc, MTK_CQDMA_SRC2, 0);
 #endif
 
 	/* setup the destination */
-	mtk_dma_set(pc, MTK_CQDMA_DST, cvd->dest & MTK_CQDMA_ADDR_LIMIT);
+	mtk_dma_write(pc, MTK_CQDMA_DST, cvd->dest & MTK_CQDMA_ADDR_LIMIT);
 #ifdef CONFIG_ARCH_DMA_ADDR_T_64BIT
-	mtk_dma_set(pc, MTK_CQDMA_DST2, cvd->dest >> MTK_CQDMA_ADDR2_SHFIT);
+	mtk_dma_write(pc, MTK_CQDMA_DST2, cvd->dest >> MTK_CQDMA_ADDR2_SHFIT);
 #else
-	mtk_dma_set(pc, MTK_CQDMA_DST2, 0);
+	mtk_dma_write(pc, MTK_CQDMA_DST2, 0);
 #endif
 
 	/* setup the length */
-	mtk_dma_set(pc, MTK_CQDMA_LEN1, cvd->len);
+	mtk_dma_write(pc, MTK_CQDMA_LEN1, cvd->len);
 
-	/* start dma engine */
-	mtk_dma_set(pc, MTK_CQDMA_EN, MTK_CQDMA_EN_BIT);
+	/* Publish buffer and register writes before ringing the engine. */
+	writel(MTK_CQDMA_EN_BIT, pc->base + MTK_CQDMA_EN);
+	pc->deadline = jiffies + 5 * HZ;
+	mod_timer(&pc->watchdog, pc->deadline);
+	return;
+failed:
+	/* No buffer address from this descriptor has been programmed. */
+	mtk_cqdma_complete_chunk(pc, true);
 }
 
 static void mtk_cqdma_issue_vchan_pending(struct mtk_cqdma_vchan *cvc)
@@ -277,8 +336,7 @@ static void mtk_cqdma_issue_vchan_pending(struct mtk_cqdma_vchan *cvc)
 
 	list_for_each_entry_safe(vd, vd2, &cvc->vc.desc_issued, node) {
 		/* need to trigger dma engine if PC's queue is empty */
-		if (list_empty(&pc->queue))
-			trigger_engine = true;
+		trigger_engine = list_empty(&pc->queue);
 
 		cvd = to_cqdma_vdesc(vd);
 
@@ -315,41 +373,28 @@ static bool mtk_cqdma_is_vchan_active(struct mtk_cqdma_vchan *cvc)
 static struct mtk_cqdma_vdesc
 *mtk_cqdma_consume_work_queue(struct mtk_cqdma_pchan *pc)
 {
-	struct mtk_cqdma_vchan *cvc;
 	struct mtk_cqdma_vdesc *cvd, *ret = NULL;
 
-	/* consume a CVD from PC's queue */
+	lockdep_assert_held(&pc->lock);
 	cvd = list_first_entry_or_null(&pc->queue,
 				       struct mtk_cqdma_vdesc, node);
-	if (unlikely(!cvd || !cvd->parent))
+	if (unlikely(!cvd))
 		return NULL;
 
-	cvc = to_cqdma_vchan(cvd->ch);
-	ret = cvd;
-
-	/* update residue of the parent CVD */
-	cvd->parent->residue -= cvd->len;
-
-	/* delete CVD from PC's queue */
+	if (cvd->vd.tx_result.result == DMA_TRANS_NOERROR)
+		cvd->residue -= cvd->len;
 	list_del(&cvd->node);
-
-	spin_lock(&cvc->vc.lock);
-
-	/* check whether all the child CVDs completed */
-	if (!cvd->parent->residue) {
-		/* add the parent VD into list desc_completed */
-		vchan_cookie_complete(&cvd->parent->vd);
-
-		/* setup completion if this VC is under synchronization */
-		if (cvc->issue_synchronize && !mtk_cqdma_is_vchan_active(cvc)) {
-			complete(&cvc->issue_completion);
-			cvc->issue_synchronize = false;
-		}
+	if (cvd->residue && !cvd->cancelled &&
+	    cvd->vd.tx_result.result == DMA_TRANS_NOERROR) {
+		cvd->src += cvd->len;
+		cvd->dest += cvd->len;
+		cvd->len = min_t(size_t, cvd->residue, MTK_CQDMA_MAX_LEN);
+		/* Give other virtual channels a turn between hardware chunks. */
+		list_add_tail(&cvd->node, &pc->queue);
+	} else {
+		ret = cvd;
 	}
 
-	spin_unlock(&cvc->vc.lock);
-
-	/* start transaction for next CVD in the queue */
 	cvd = list_first_entry_or_null(&pc->queue,
 				       struct mtk_cqdma_vdesc, node);
 	if (cvd)
@@ -361,61 +406,71 @@ static struct mtk_cqdma_vdesc
 static void mtk_cqdma_tasklet_cb(struct tasklet_struct *t)
 {
 	struct mtk_cqdma_pchan *pc = from_tasklet(pc, t, tasklet);
-	struct mtk_cqdma_vdesc *cvd = NULL;
+	struct mtk_cqdma_vdesc *cvd;
+	struct mtk_cqdma_vchan *cvc = NULL;
+	bool run_dependencies = false;
 	unsigned long flags;
 
 	spin_lock_irqsave(&pc->lock, flags);
-	/* consume the queue */
+	if (!pc->ready) {
+		spin_unlock_irqrestore(&pc->lock, flags);
+		return;
+	}
+	pc->ready = false;
+	del_timer(&pc->watchdog);
 	cvd = mtk_cqdma_consume_work_queue(pc);
+	if (cvd) {
+		cvc = to_cqdma_vchan(cvd->ch);
+		cvc->completing = cvd;
+		run_dependencies = !cvd->cancelled &&
+				   cvd->vd.tx_result.result == DMA_TRANS_NOERROR;
+	}
 	spin_unlock_irqrestore(&pc->lock, flags);
 
-	/* submit the next CVD */
-	if (cvd) {
+	/* Dependencies may submit work or cancel this channel. */
+	if (run_dependencies)
 		dma_run_dependencies(&cvd->vd.tx);
 
-		/*
-		 * free child CVD after completion.
-		 * the parent CVD would be freeed with desc_free by user.
-		 */
-		if (cvd->parent != cvd)
-			kfree(cvd);
+	if (cvd) {
+		spin_lock_irqsave(&pc->lock, flags);
+		spin_lock(&cvc->vc.lock);
+		cvc->completing = NULL;
+		if (cvd->cancelled)
+			vchan_terminate_vdesc(&cvd->vd);
+		else
+			vchan_cookie_complete(&cvd->vd);
+		/* The descriptor may be freed after publication. */
+		if (cvc->terminating && !mtk_cqdma_is_vchan_active(cvc))
+			complete(&cvc->issue_completion);
+		spin_unlock(&cvc->vc.lock);
+		spin_unlock_irqrestore(&pc->lock, flags);
 	}
 
-	/* re-enable interrupt before leaving tasklet */
-	enable_irq(pc->irq);
 }
 
 static irqreturn_t mtk_cqdma_irq(int irq, void *devid)
 {
 	struct mtk_cqdma_device *cqdma = devid;
-	irqreturn_t ret = IRQ_NONE;
-	bool schedule_tasklet = false;
+	struct mtk_cqdma_pchan *pc;
 	u32 i;
 
-	/* clear interrupt flags for each PC */
-	for (i = 0; i < cqdma->dma_channels; ++i, schedule_tasklet = false) {
-		spin_lock(&cqdma->pc[i]->lock);
-		if (mtk_dma_read(cqdma->pc[i],
-				 MTK_CQDMA_INT_FLAG) & MTK_CQDMA_INT_FLAG_BIT) {
-			/* clear interrupt */
-			mtk_dma_clr(cqdma->pc[i], MTK_CQDMA_INT_FLAG,
-				    MTK_CQDMA_INT_FLAG_BIT);
-
-			schedule_tasklet = true;
-			ret = IRQ_HANDLED;
+	for (i = 0; i < cqdma->dma_channels; i++) {
+		pc = cqdma->pc[i];
+		if (pc->irq != irq)
+			continue;
+		spin_lock(&pc->lock);
+		if (!(mtk_dma_read(pc, MTK_CQDMA_INT_FLAG) & MTK_CQDMA_INT_FLAG_BIT)) {
+			spin_unlock(&pc->lock);
+			return IRQ_NONE;
 		}
-		spin_unlock(&cqdma->pc[i]->lock);
-
-		if (schedule_tasklet) {
-			/* disable interrupt */
-			disable_irq_nosync(cqdma->pc[i]->irq);
-
-			/* schedule the tasklet to handle the transactions */
-			tasklet_schedule(&cqdma->pc[i]->tasklet);
-		}
+		mtk_dma_clr(pc, MTK_CQDMA_INT_FLAG, MTK_CQDMA_INT_FLAG_BIT);
+		if (!pc->ready && !list_empty(&pc->queue) &&
+		    !mtk_cqdma_poll_engine_done(pc, true))
+			mtk_cqdma_complete_chunk(pc, false);
+		spin_unlock(&pc->lock);
+		return IRQ_HANDLED;
 	}
-
-	return ret;
+	return IRQ_NONE;
 }
 
 static struct virt_dma_desc *mtk_cqdma_find_active_desc(struct dma_chan *c,
@@ -423,15 +478,13 @@ static struct virt_dma_desc *mtk_cqdma_find_active_desc(struct dma_chan *c,
 {
 	struct mtk_cqdma_vchan *cvc = to_cqdma_vchan(c);
 	struct virt_dma_desc *vd;
-	unsigned long flags;
+	struct mtk_cqdma_vdesc *cvd;
 
-	spin_lock_irqsave(&cvc->pc->lock, flags);
-	list_for_each_entry(vd, &cvc->pc->queue, node)
-		if (vd->tx.cookie == cookie) {
-			spin_unlock_irqrestore(&cvc->pc->lock, flags);
-			return vd;
-		}
-	spin_unlock_irqrestore(&cvc->pc->lock, flags);
+	lockdep_assert_held(&cvc->pc->lock);
+	lockdep_assert_held(&cvc->vc.lock);
+	list_for_each_entry(cvd, &cvc->pc->queue, node)
+		if (cvd->ch == c && cvd->vd.tx.cookie == cookie)
+			return &cvd->vd;
 
 	list_for_each_entry(vd, &cvc->vc.desc_issued, node)
 		if (vd->tx.cookie == cookie)
@@ -455,14 +508,16 @@ static enum dma_status mtk_cqdma_tx_status(struct dma_chan *c,
 	if (ret == DMA_COMPLETE || !txstate)
 		return ret;
 
-	spin_lock_irqsave(&cvc->vc.lock, flags);
+	/* Same PC-before-VC lock order as issue and completion. */
+	spin_lock_irqsave(&cvc->pc->lock, flags);
+	spin_lock(&cvc->vc.lock);
 	vd = mtk_cqdma_find_active_desc(c, cookie);
-	spin_unlock_irqrestore(&cvc->vc.lock, flags);
-
 	if (vd) {
 		cvd = to_cqdma_vdesc(vd);
 		bytes = cvd->residue;
 	}
+	spin_unlock(&cvc->vc.lock);
+	spin_unlock_irqrestore(&cvc->pc->lock, flags);
 
 	dma_set_residue(txstate, bytes);
 
@@ -490,126 +545,109 @@ static struct dma_async_tx_descriptor *
 mtk_cqdma_prep_dma_memcpy(struct dma_chan *c, dma_addr_t dest,
 			  dma_addr_t src, size_t len, unsigned long flags)
 {
-	struct mtk_cqdma_vdesc **cvd;
-	struct dma_async_tx_descriptor *tx = NULL, *prev_tx = NULL;
-	size_t i, tlen, nr_vd;
+	struct mtk_cqdma_vdesc *cvd;
+	struct dma_async_tx_descriptor *tx;
 
-	/*
-	 * In the case that trsanction length is larger than the
-	 * DMA engine supports, a single memcpy transaction needs
-	 * to be separated into several DMA transactions.
-	 * Each DMA transaction would be described by a CVD,
-	 * and the first one is referred as the parent CVD,
-	 * while the others are child CVDs.
-	 * The parent CVD's tx descriptor is the only tx descriptor
-	 * returned to the DMA user, and it should not be completed
-	 * until all the child CVDs completed.
-	 */
-	nr_vd = DIV_ROUND_UP(len, MTK_CQDMA_MAX_LEN);
-	cvd = kcalloc(nr_vd, sizeof(*cvd), GFP_NOWAIT);
+	if (!len || len - 1 > (dma_addr_t)~0 - src ||
+	    len - 1 > (dma_addr_t)~0 - dest)
+		return NULL;
+
+	cvd = kzalloc(sizeof(*cvd), GFP_NOWAIT);
 	if (!cvd)
 		return NULL;
 
-	for (i = 0; i < nr_vd; ++i) {
-		cvd[i] = kzalloc(sizeof(*cvd[i]), GFP_NOWAIT);
-		if (!cvd[i]) {
-			for (; i > 0; --i)
-				kfree(cvd[i - 1]);
-			return NULL;
-		}
-
-		/* setup dma channel */
-		cvd[i]->ch = c;
-
-		/* setup sourece, destination, and length */
-		tlen = (len > MTK_CQDMA_MAX_LEN) ? MTK_CQDMA_MAX_LEN : len;
-		cvd[i]->len = tlen;
-		cvd[i]->src = src;
-		cvd[i]->dest = dest;
-
-		/* setup tx descriptor */
-		tx = vchan_tx_prep(to_virt_chan(c), &cvd[i]->vd, flags);
-		tx->next = NULL;
-
-		if (!i) {
-			cvd[0]->residue = len;
-		} else {
-			prev_tx->next = tx;
-			cvd[i]->residue = tlen;
-		}
-
-		cvd[i]->parent = cvd[0];
-
-		/* update the src, dest, len, prev_tx for the next CVD */
-		src += tlen;
-		dest += tlen;
-		len -= tlen;
-		prev_tx = tx;
-	}
-
-	return &cvd[0]->vd.tx;
-}
-
-static void mtk_cqdma_free_inactive_desc(struct dma_chan *c)
-{
-	struct virt_dma_chan *vc = to_virt_chan(c);
-	unsigned long flags;
-	LIST_HEAD(head);
-
 	/*
-	 * set desc_allocated, desc_submitted,
-	 * and desc_issued as the candicates to be freed
+	 * Keep one virtual descriptor for the whole transaction. Hardware
+	 * chunks stay on the physical queue rather than on tx.next, whose
+	 * descriptors could otherwise be freed while the parent is active.
 	 */
-	spin_lock_irqsave(&vc->lock, flags);
-	list_splice_tail_init(&vc->desc_allocated, &head);
-	list_splice_tail_init(&vc->desc_submitted, &head);
-	list_splice_tail_init(&vc->desc_issued, &head);
-	spin_unlock_irqrestore(&vc->lock, flags);
-
-	/* free descriptor lists */
-	vchan_dma_desc_free_list(vc, &head);
-}
-
-static void mtk_cqdma_free_active_desc(struct dma_chan *c)
-{
-	struct mtk_cqdma_vchan *cvc = to_cqdma_vchan(c);
-	bool sync_needed = false;
-	unsigned long pc_flags;
-	unsigned long vc_flags;
-
-	/* acquire PC's lock first due to lock dependency in dma ISR */
-	spin_lock_irqsave(&cvc->pc->lock, pc_flags);
-	spin_lock_irqsave(&cvc->vc.lock, vc_flags);
-
-	/* synchronization is required if this VC is active */
-	if (mtk_cqdma_is_vchan_active(cvc)) {
-		cvc->issue_synchronize = true;
-		sync_needed = true;
-	}
-
-	spin_unlock_irqrestore(&cvc->vc.lock, vc_flags);
-	spin_unlock_irqrestore(&cvc->pc->lock, pc_flags);
-
-	/* waiting for the completion of this VC */
-	if (sync_needed)
-		wait_for_completion(&cvc->issue_completion);
-
-	/* free all descriptors in list desc_completed */
-	vchan_synchronize(&cvc->vc);
-
-	WARN_ONCE(!list_empty(&cvc->vc.desc_completed),
-		  "Desc pending still in list desc_completed\n");
+	cvd->ch = c;
+	cvd->len = min_t(size_t, len, MTK_CQDMA_MAX_LEN);
+	cvd->residue = len;
+	cvd->src = src;
+	cvd->dest = dest;
+	tx = vchan_tx_prep(to_virt_chan(c), &cvd->vd, flags);
+	tx->next = NULL;
+	return tx;
 }
 
 static int mtk_cqdma_terminate_all(struct dma_chan *c)
 {
-	/* free descriptors not processed yet by hardware */
-	mtk_cqdma_free_inactive_desc(c);
+	struct mtk_cqdma_vchan *cvc = to_cqdma_vchan(c);
+	struct mtk_cqdma_pchan *pc = cvc->pc;
+	struct mtk_cqdma_vdesc *cvd, *next, *running;
+	unsigned long flags;
+	int err = 0;
 
-	/* free descriptors being processed by hardware */
-	mtk_cqdma_free_active_desc(c);
+	spin_lock_irqsave(&pc->lock, flags);
+	spin_lock(&cvc->vc.lock);
+	if (!cvc->terminating) {
+		cvc->terminating = true;
+		reinit_completion(&cvc->issue_completion);
+	}
 
-	return 0;
+	/* Keep memory owned until the sleepable synchronize operation. */
+	list_splice_tail_init(&cvc->vc.desc_allocated, &cvc->vc.desc_terminated);
+	list_splice_tail_init(&cvc->vc.desc_submitted, &cvc->vc.desc_terminated);
+	list_splice_tail_init(&cvc->vc.desc_issued, &cvc->vc.desc_terminated);
+	list_splice_tail_init(&cvc->vc.desc_completed, &cvc->vc.desc_terminated);
+
+	running = list_first_entry_or_null(&pc->queue,
+					   struct mtk_cqdma_vdesc, node);
+	list_for_each_entry_safe(cvd, next, &pc->queue, node) {
+		if (cvd->ch != c)
+			continue;
+		cvd->cancelled = true;
+		/* Only the head owns hardware. Keep the next VC queued until
+		 * the old completion flag has been acknowledged under this lock.
+		 */
+		if (cvd == running) {
+			if (pc->ready)
+				continue;
+			if (mtk_dma_read(pc, MTK_CQDMA_EN) & MTK_CQDMA_EN_BIT) {
+				mtk_dma_set(pc, MTK_CQDMA_FLUSH, MTK_CQDMA_FLUSH_BIT);
+				err = mtk_cqdma_poll_engine_done(pc, true);
+				mtk_dma_clr(pc, MTK_CQDMA_FLUSH, MTK_CQDMA_FLUSH_BIT);
+				if (err)
+					err = mtk_cqdma_hard_reset(pc);
+			}
+			if (!err) {
+				mtk_dma_clr(pc, MTK_CQDMA_INT_FLAG, MTK_CQDMA_INT_FLAG_BIT);
+				mtk_cqdma_complete_chunk(pc, true);
+			}
+			continue;
+		}
+		list_del(&cvd->node);
+		vchan_terminate_vdesc(&cvd->vd);
+	}
+	if (cvc->completing)
+		cvc->completing->cancelled = true;
+	if (!cvc->completing && !mtk_cqdma_is_vchan_active(cvc))
+		complete(&cvc->issue_completion);
+	spin_unlock(&cvc->vc.lock);
+	spin_unlock_irqrestore(&pc->lock, flags);
+	return err;
+}
+
+static void mtk_cqdma_synchronize(struct dma_chan *c)
+{
+	struct mtk_cqdma_vchan *cvc = to_cqdma_vchan(c);
+	unsigned long flags;
+	bool terminating;
+
+	spin_lock_irqsave(&cvc->pc->lock, flags);
+	terminating = cvc->terminating;
+	spin_unlock_irqrestore(&cvc->pc->lock, flags);
+	if (terminating)
+		wait_for_completion(&cvc->issue_completion);
+
+	/* The physical tasklet also owns the VC outside its queue lock. */
+	tasklet_kill(&cvc->pc->tasklet);
+	vchan_synchronize(&cvc->vc);
+
+	spin_lock_irqsave(&cvc->pc->lock, flags);
+	cvc->terminating = false;
+	spin_unlock_irqrestore(&cvc->pc->lock, flags);
 }
 
 static int mtk_cqdma_alloc_chan_resources(struct dma_chan *c)
@@ -617,6 +655,7 @@ static int mtk_cqdma_alloc_chan_resources(struct dma_chan *c)
 	struct mtk_cqdma_device *cqdma = to_cqdma_dev(c);
 	struct mtk_cqdma_vchan *vc = to_cqdma_vchan(c);
 	struct mtk_cqdma_pchan *pc = NULL;
+	int err;
 	u32 i, min_refcnt = U32_MAX, refcnt;
 	unsigned long flags;
 
@@ -636,7 +675,11 @@ static int mtk_cqdma_alloc_chan_resources(struct dma_chan *c)
 
 	if (!refcount_read(&pc->refcnt)) {
 		/* allocate PC when the refcount is zero */
-		mtk_cqdma_hard_reset(pc);
+		err = mtk_cqdma_hard_reset(pc);
+		if (err) {
+			spin_unlock_irqrestore(&pc->lock, flags);
+			return err;
+		}
 
 		/* enable interrupt for this PC */
 		mtk_dma_set(pc, MTK_CQDMA_INT_EN, MTK_CQDMA_INT_EN_BIT);
@@ -664,6 +707,7 @@ static void mtk_cqdma_free_chan_resources(struct dma_chan *c)
 
 	/* free all descriptors in all lists on the VC */
 	mtk_cqdma_terminate_all(c);
+	mtk_cqdma_synchronize(c);
 
 	spin_lock_irqsave(&cvc->pc->lock, flags);
 
@@ -695,7 +739,11 @@ static int mtk_cqdma_hw_init(struct mtk_cqdma_device *cqdma)
 	u32 i;
 
 	pm_runtime_enable(cqdma2dev(cqdma));
-	pm_runtime_get_sync(cqdma2dev(cqdma));
+	err = pm_runtime_resume_and_get(cqdma2dev(cqdma));
+	if (err < 0) {
+		pm_runtime_disable(cqdma2dev(cqdma));
+		return err;
+	}
 
 	err = clk_prepare_enable(cqdma->clk);
 
@@ -717,6 +765,10 @@ static int mtk_cqdma_hw_init(struct mtk_cqdma_device *cqdma)
 			pm_runtime_disable(cqdma2dev(cqdma));
 			return -EINVAL;
 		}
+		mtk_dma_clr(cqdma->pc[i], MTK_CQDMA_INT_EN,
+			    MTK_CQDMA_INT_EN_BIT);
+		mtk_dma_clr(cqdma->pc[i], MTK_CQDMA_INT_FLAG,
+			    MTK_CQDMA_INT_FLAG_BIT);
 		spin_unlock_irqrestore(&cqdma->pc[i]->lock, flags);
 	}
 
@@ -740,6 +792,27 @@ static void mtk_cqdma_hw_deinit(struct mtk_cqdma_device *cqdma)
 
 	pm_runtime_put_sync(cqdma2dev(cqdma));
 	pm_runtime_disable(cqdma2dev(cqdma));
+}
+
+static void mtk_cqdma_irq_quiesce(struct mtk_cqdma_device *cqdma)
+{
+	unsigned long flags;
+	u32 i;
+
+	/* Mask the device while registers are still accessible. */
+	for (i = 0; i < cqdma->dma_channels; ++i) {
+		spin_lock_irqsave(&cqdma->pc[i]->lock, flags);
+		mtk_dma_clr(cqdma->pc[i], MTK_CQDMA_INT_EN,
+			    MTK_CQDMA_INT_EN_BIT);
+		spin_unlock_irqrestore(&cqdma->pc[i]->lock, flags);
+	}
+
+	/* Drain every completion source before gating the clock. */
+	for (i = 0; i < cqdma->dma_channels; ++i) {
+		disable_irq(cqdma->pc[i]->irq);
+		timer_shutdown_sync(&cqdma->pc[i]->watchdog);
+		tasklet_kill(&cqdma->pc[i]->tasklet);
+	}
 }
 
 static const struct of_device_id mtk_cqdma_match[] = {
@@ -780,6 +853,7 @@ static int mtk_cqdma_probe(struct platform_device *pdev)
 	dd->device_issue_pending = mtk_cqdma_issue_pending;
 	dd->device_prep_dma_memcpy = mtk_cqdma_prep_dma_memcpy;
 	dd->device_terminate_all = mtk_cqdma_terminate_all;
+	dd->device_synchronize = mtk_cqdma_synchronize;
 	dd->src_addr_widths = MTK_CQDMA_DMA_BUSWIDTHS;
 	dd->dst_addr_widths = MTK_CQDMA_DMA_BUSWIDTHS;
 	dd->directions = BIT(DMA_MEM_TO_MEM);
@@ -806,23 +880,13 @@ static int mtk_cqdma_probe(struct platform_device *pdev)
 
 		cqdma->dma_channels = MTK_CQDMA_NR_PCHANS;
 	}
-	if (pdev->dev.of_node) {
-		err = of_property_read_u32(pdev->dev.of_node,
-					   "dma-channel-mask",
-					   &cqdma->dma_mask);
-	} else {
-		err = 0;
-	}
-
-	if (err) {
-		dev_warn(&pdev->dev,
-			 "Using 0 as missing dma-channel-mask property\n");
-		cqdma->dma_mask = 0;
-	}
-	if (dma_set_mask(&pdev->dev, DMA_BIT_MASK(cqdma->dma_mask))) {
-		dev_warn(&pdev->dev, "DMA set mask failed\n");
-		return -EINVAL;
-	}
+	err = of_property_read_u32(pdev->dev.of_node, "dma-channel-mask",
+				   &cqdma->dma_mask);
+	if (err || !cqdma->dma_mask || cqdma->dma_mask > 64)
+		return dev_err_probe(&pdev->dev, -EINVAL, "invalid DMA address width\n");
+	err = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(cqdma->dma_mask));
+	if (err)
+		return dev_err_probe(&pdev->dev, err, "unsupported DMA address width\n");
 	cqdma->pc = devm_kcalloc(&pdev->dev, cqdma->dma_channels,
 				 sizeof(*cqdma->pc), GFP_KERNEL);
 	if (!cqdma->pc)
@@ -849,14 +913,19 @@ static int mtk_cqdma_probe(struct platform_device *pdev)
 			return PTR_ERR(cqdma->pc[i]->base);
 
 		/* allocate IRQ resource */
-		cqdma->pc[i]->irq = platform_get_irq(pdev, i);
-		if (!cqdma->pc[i]->irq) {
-			dev_err(&pdev->dev, "No irq resource for %s\n",
-				dev_name(&pdev->dev));
-			return -EINVAL;
-		}
+		err = platform_get_irq(pdev, i);
+		if (err < 0)
+			return err;
+		cqdma->pc[i]->irq = err;
+		tasklet_setup(&cqdma->pc[i]->tasklet, mtk_cqdma_tasklet_cb);
+		cqdma->pc[i]->dev = &pdev->dev;
+		timer_setup(&cqdma->pc[i]->watchdog, mtk_cqdma_watchdog, 0);
+	}
+
+	for (i = 0; i < cqdma->dma_channels; ++i) {
 		err = devm_request_irq(&pdev->dev, cqdma->pc[i]->irq,
-				       mtk_cqdma_irq, 0, dev_name(&pdev->dev),
+				       mtk_cqdma_irq, IRQF_NO_AUTOEN,
+				       dev_name(&pdev->dev),
 				       cqdma);
 		if (err) {
 			dev_err(&pdev->dev,
@@ -878,38 +947,37 @@ static int mtk_cqdma_probe(struct platform_device *pdev)
 		init_completion(&vc->issue_completion);
 	}
 
+	err = mtk_cqdma_hw_init(cqdma);
+	if (err) {
+		dev_err(&pdev->dev,
+			"MediaTek CQDMA HW initialization failed %d\n", err);
+		return err;
+	}
+
+	for (i = 0; i < cqdma->dma_channels; ++i)
+		enable_irq(cqdma->pc[i]->irq);
+
 	err = dma_async_device_register(dd);
 	if (err)
-		return err;
+		goto err_hw;
 
 	err = of_dma_controller_register(pdev->dev.of_node,
-					 of_dma_xlate_by_chan_id, cqdma);
+					 of_dma_xlate_by_chan_id, dd);
 	if (err) {
 		dev_err(&pdev->dev,
 			"MediaTek CQDMA OF registration failed %d\n", err);
 		goto err_unregister;
 	}
 
-	err = mtk_cqdma_hw_init(cqdma);
-	if (err) {
-		dev_err(&pdev->dev,
-			"MediaTek CQDMA HW initialization failed %d\n", err);
-		goto err_unregister;
-	}
-
 	platform_set_drvdata(pdev, cqdma);
-
-	/* initialize tasklet for each PC */
-	for (i = 0; i < cqdma->dma_channels; ++i)
-		tasklet_setup(&cqdma->pc[i]->tasklet, mtk_cqdma_tasklet_cb);
-
 	dev_info(&pdev->dev, "MediaTek CQDMA driver registered\n");
-
 	return 0;
 
 err_unregister:
 	dma_async_device_unregister(dd);
-
+err_hw:
+	mtk_cqdma_irq_quiesce(cqdma);
+	mtk_cqdma_hw_deinit(cqdma);
 	return err;
 }
 
@@ -917,37 +985,20 @@ static void mtk_cqdma_remove(struct platform_device *pdev)
 {
 	struct mtk_cqdma_device *cqdma = platform_get_drvdata(pdev);
 	struct mtk_cqdma_vchan *vc;
-	unsigned long flags;
-	int i;
-	dma_async_device_unregister(&cqdma->ddev);
+	u32 i;
+
 	of_dma_controller_free(pdev->dev.of_node);
-	/* disable hardware */
-	mtk_cqdma_hw_deinit(cqdma);
-	/* kill VC task */
+	dma_async_device_unregister(&cqdma->ddev);
+	mtk_cqdma_irq_quiesce(cqdma);
+
 	for (i = 0; i < cqdma->dma_requests; i++) {
 		vc = &cqdma->vc[i];
-
-		list_del(&vc->vc.chan.device_node);
 		tasklet_kill(&vc->vc.task);
+		list_del(&vc->vc.chan.device_node);
 	}
 
-	/* disable interrupt */
-	for (i = 0; i < cqdma->dma_channels; i++) {
-		spin_lock_irqsave(&cqdma->pc[i]->lock, flags);
-		mtk_dma_clr(cqdma->pc[i], MTK_CQDMA_INT_EN,
-			    MTK_CQDMA_INT_EN_BIT);
-		spin_unlock_irqrestore(&cqdma->pc[i]->lock, flags);
-
-		/* Waits for any pending IRQ handlers to complete */
-		synchronize_irq(cqdma->pc[i]->irq);
-
-		tasklet_kill(&cqdma->pc[i]->tasklet);
-	}
-	devm_kfree(&pdev->dev, cqdma->vc);
-	for (i = 0; i < cqdma->dma_channels; ++i)
-		devm_kfree(&pdev->dev, cqdma->pc[i]);
-	devm_kfree(&pdev->dev, cqdma->pc);
-	devm_kfree(&pdev->dev, cqdma);
+	mtk_cqdma_hw_deinit(cqdma);
+	/* devres frees IRQs before physical-channel storage and register mappings. */
 }
 
 static struct platform_driver mtk_cqdma_driver = {
@@ -955,6 +1006,7 @@ static struct platform_driver mtk_cqdma_driver = {
 	.remove = mtk_cqdma_remove,
 	.driver = {
 		.name           = KBUILD_MODNAME,
+		.suppress_bind_attrs = true,
 		.of_match_table = mtk_cqdma_match,
 	},
 };

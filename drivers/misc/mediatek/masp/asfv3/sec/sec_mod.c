@@ -4,6 +4,7 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/compat.h>
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/moduleparam.h>
@@ -62,6 +63,7 @@ static struct sec_mod sec = { 0 };
 static struct cdev sec_dev;
 static struct class *sec_class;
 static struct device *sec_device;
+static bool soc_id_available;
 static const struct of_device_id masp_of_ids[] = {
 	{.compatible = "mediatek,masp",},
 	{}
@@ -97,7 +99,10 @@ static const struct file_operations sec_fops = {
 	.release = sec_release,
 	.write = NULL,
 	.read = NULL,
-	.unlocked_ioctl = sec_ioctl
+	.unlocked_ioctl = sec_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = compat_ptr_ioctl,
+#endif
 };
 
 /**************************************************************************
@@ -125,7 +130,7 @@ static const struct proc_ops sec_proc_rid_fops = {
 	.proc_open = sec_proc_rid_open,
 	.proc_read = seq_read,
 	.proc_lseek = seq_lseek,
-	.proc_release = seq_release,
+	.proc_release = single_release,
 };
 
 /**************************************************************************
@@ -137,9 +142,9 @@ static int sec_proc_soc_id_show(struct seq_file *m, void *v)
 
 	if (m == NULL)
 		return -EINVAL;
+	if (!soc_id_available)
+		return -ENODATA;
 
-	if (v == NULL)
-		return -EINVAL;
 
 	seq_printf(m, "SOC_ID: ");
 	for (i = 0; i < NUM_SOC_ID_IN_BYTES; i++)
@@ -158,7 +163,7 @@ static const struct proc_ops sec_proc_soc_id_fops = {
 	.proc_open = sec_proc_soc_id_open,
 	.proc_read = seq_read,
 	.proc_lseek = seq_lseek,
-	.proc_release = seq_release,
+	.proc_release = single_release,
 };
 
 /**************************************************************************
@@ -173,7 +178,7 @@ static int reboot_handler_set_eio_flag(struct notifier_block *reboot,
 
 	if (cmd && !strcmp(cmd, dm_error_cmd))
 		ret = masp_hal_set_dm_verity_error();
-	return ret;
+	return notifier_from_errno(ret);
 }
 
 static struct notifier_block reboot_handler_notifier = {
@@ -255,11 +260,13 @@ static int sec_init(struct platform_device *dev)
 		pr_notice("[%s] Create /proc/soc_id failed(0x%x)\n",
 			  SEC_DEV_NAME,
 			  ret);
-		goto err_device;
+		goto err_rid;
 	}
 
 	return ret;
 
+err_rid:
+	remove_proc_entry("rid", NULL);
 err_device:
 	device_destroy(sec_class, id);
 err_cdev:
@@ -279,6 +286,7 @@ err_chedev:
  **************************************************************************/
 static void sec_exit(void)
 {
+	remove_proc_entry("soc_id", NULL);
 	remove_proc_entry("rid", NULL);
 	device_destroy(sec_class, sec.id);
 	cdev_del(&sec_dev);
@@ -309,6 +317,7 @@ void masp_remove(struct platform_device *dev)
 static struct platform_driver masp_driver = {
 	.driver = {
 		.name = "masp",
+		.suppress_bind_attrs = true,
 		.owner = THIS_MODULE,
 		.of_match_table = masp_of_ids,
 	},
@@ -318,8 +327,10 @@ static struct platform_driver masp_driver = {
 
 static int __init masp_get_from_dts(void)
 {
-	struct masp_tag *tags;
-	int i;
+	struct masp_tag tag;
+	const struct masp_tag *tags = &tag;
+	const void *data;
+	int i, length;
 	struct device_node *np_chosen = NULL;
 
 	np_chosen = of_find_node_by_path("/chosen");
@@ -327,15 +338,25 @@ static int __init masp_get_from_dts(void)
 
 		np_chosen = of_find_node_by_path("/chosen@0");
 		if (!np_chosen)
-			return 1;
+			return -ENODEV;
 	}
 
-	tags = (struct masp_tag *)
-			of_get_property(np_chosen, "atag,masp", NULL);
-
-
-	if (!tags)
-		return 1;
+	data = of_get_property(np_chosen, "atag,masp", &length);
+	if (!data) {
+		of_node_put(np_chosen);
+		return -ENODATA;
+	}
+	if (length < offsetof(struct masp_tag, soc_id) ||
+	    (length != offsetof(struct masp_tag, soc_id) &&
+	     length < sizeof(tag))) {
+		of_node_put(np_chosen);
+		return -EINVAL;
+	}
+	/* Retain the native bootloader layout, without assuming alignment. */
+	memset(&tag, 0, sizeof(tag));
+	memcpy(&tag, data, min_t(size_t, length, sizeof(tag)));
+	soc_id_available = length >= sizeof(tag);
+	of_node_put(np_chosen);
 
 	g_rom_info_sbc_attr = tags->rom_info_sbc_attr;
 	g_rom_info_sdl_attr = tags->rom_info_sdl_attr;
@@ -359,7 +380,9 @@ static int __init masp_init(void)
 {
 	int ret;
 
-	masp_get_from_dts();
+	ret = masp_get_from_dts();
+	if (ret)
+		return ret;
 	ret = platform_driver_register(&masp_driver);
 	if (ret) {
 		pr_notice("[%s] Reg platform driver failed (%d)\n",
@@ -367,14 +390,17 @@ static int __init masp_init(void)
 			  ret);
 		return ret;
 	}
-	register_reboot_notifier(&reboot_handler_notifier);
+	ret = register_reboot_notifier(&reboot_handler_notifier);
+	if (ret)
+		platform_driver_unregister(&masp_driver);
 	return ret;
 }
 
 static void __exit masp_exit(void)
 {
-	platform_driver_unregister(&masp_driver);
 	unregister_reboot_notifier(&reboot_handler_notifier);
+	platform_driver_unregister(&masp_driver);
+	masp_hal_release_dm_verity_mapping();
 }
 
 

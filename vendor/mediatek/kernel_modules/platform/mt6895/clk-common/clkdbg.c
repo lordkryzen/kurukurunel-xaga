@@ -1885,31 +1885,38 @@ static const struct proc_ops clkdbg_fops = {
 
 int clk_dbg_driver_register(struct platform_driver *drv, const char *name)
 {
-	static struct platform_device *clk_dbg_dev;
+	struct platform_device *clk_dbg_dev = NULL;
 #if IS_ENABLED(CONFIG_MTK_CLKMGR_DEBUG)
 	struct proc_dir_entry *entry;
 #endif
-	int r = 0;
+	int r;
 
 	if (name) {
 		clk_dbg_dev = platform_device_register_simple(name, -1, NULL, 0);
 		if (IS_ERR(clk_dbg_dev))
-			pr_warn("unable to register %s device", name);
-	}
-
-	if (r != 0) {
-		pr_warn("%s(): register_pm_notifier(%d)\n", __func__, r);
-		return r;
+			return PTR_ERR(clk_dbg_dev);
 	}
 
 #if IS_ENABLED(CONFIG_MTK_CLKMGR_DEBUG)
 	entry = proc_create("clkdbg", 0644, NULL, &clkdbg_fops);
-	if (entry == 0)
-		return -ENOMEM;
+	if (!entry) {
+		r = -ENOMEM;
+		goto err_unregister_device;
+	}
 #endif
-	if (name)
-		r = platform_driver_register(drv);
+	if (!name)
+		return 0;
 
+	r = platform_driver_register(drv);
+	if (!r)
+		return 0;
+
+#if IS_ENABLED(CONFIG_MTK_CLKMGR_DEBUG)
+	proc_remove(entry);
+err_unregister_device:
+#endif
+	if (clk_dbg_dev)
+		platform_device_unregister(clk_dbg_dev);
 	return r;
 }
 EXPORT_SYMBOL(clk_dbg_driver_register);

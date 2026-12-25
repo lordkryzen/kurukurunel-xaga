@@ -1,0 +1,4 @@
+LINUXINCLUDE := -I$(srctree)/include/mediatek $(LINUXINCLUDE)
+ccflags-y += -I$(srctree)/drivers/misc/mediatek/include
+obj-m := mtk-dvfsrc-devfreq.o mtk-socinfo.o pidmap.o
+obj-m += mtk-teeperf.o

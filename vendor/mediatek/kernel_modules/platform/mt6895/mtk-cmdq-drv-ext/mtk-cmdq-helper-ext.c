@@ -5,6 +5,7 @@
 
 #include "linux/stddef.h"
 #include <linux/completion.h>
+#include <linux/refcount.h>
 #include <linux/errno.h>
 #include <linux/of_address.h>
 #include <linux/soc/mediatek/mtk-cmdq-ext.h>
@@ -78,7 +79,7 @@ struct cmdq_sec_helper_fp *cmdq_sec_helper;
 /* sleep for 8 bit, which around 9.85us */
 #define CMDQ_POLL_SLEEP			0x8
 
-#define CMDQ_GET_ADDR_H(addr)		(sizeof(addr) > 32 ? (addr >> 32) : 0)
+#define CMDQ_GET_ADDR_H(addr)		upper_32_bits((u64)(addr))
 #define CMDQ_GET_ARG_B(arg)		(((arg) & GENMASK(31, 16)) >> 16)
 #define CMDQ_GET_ARG_C(arg)		((arg) & GENMASK(15, 0))
 #define CMDQ_GET_32B_VALUE(argb, argc)	((u32)((argb) << 16) | (argc))
@@ -161,7 +162,144 @@ struct client_priv {
 	u32 pool_limit;
 	atomic_t buf_cnt;
 	struct workqueue_struct *flushq;
+	refcount_t refs;
+	spinlock_t lock;
+	bool closing;
+	struct cmdq_client *client;
+	struct work_struct close_work;
+	struct work_struct free_work;
 };
+
+struct cmdq_pkt_client_ref {
+	struct list_head entry;
+	struct cmdq_client *client;
+};
+
+struct cmdq_pkt_storage {
+	struct cmdq_pkt pkt;
+	refcount_t refs;
+	unsigned long state;
+	struct list_head clients;
+};
+
+static void cmdq_pkt_destroy_work(struct work_struct *work_item);
+
+static bool cmdq_client_is_closing(struct cmdq_client *client)
+{
+	struct client_priv *priv = client->cl_priv;
+
+	return priv && READ_ONCE(priv->closing);
+}
+
+static void cmdq_client_free_work(struct work_struct *work)
+{
+	struct client_priv *priv = container_of(work, struct client_priv, free_work);
+	struct cmdq_client *client = priv->client;
+
+	if (priv->flushq)
+		destroy_workqueue(priv->flushq);
+	if (client->backup_va)
+		cmdq_mbox_buf_free(client, client->backup_va, client->backup_pa);
+	if (priv->buf_pool)
+		dma_pool_destroy(priv->buf_pool);
+	mbox_free_channel(client->chan);
+	kfree(priv);
+	kfree(client);
+}
+
+static void cmdq_client_put(struct cmdq_client *client)
+{
+	struct client_priv *priv = client->cl_priv;
+
+	if (refcount_dec_and_test(&priv->refs))
+		queue_work(system_unbound_wq, &priv->free_work);
+}
+
+static void cmdq_client_close_work(struct work_struct *work)
+{
+	struct client_priv *priv = container_of(work, struct client_priv, close_work);
+	struct cmdq_client *client = priv->client;
+
+	/* Keep the channel claimed until all packet and callback owners leave. */
+	mutex_lock(&client->chan_mutex);
+	mutex_unlock(&client->chan_mutex);
+	client->chan->mbox->ops->shutdown(client->chan);
+	cmdq_client_put(client);
+}
+
+int cmdq_pkt_set_client(struct cmdq_pkt *pkt, struct cmdq_client *client)
+{
+	struct cmdq_pkt_storage *storage = container_of(pkt, struct cmdq_pkt_storage, pkt);
+	struct cmdq_pkt_client_ref *ref;
+	struct client_priv *priv;
+	unsigned long flags;
+
+	if (!client) {
+		pkt->cl = NULL;
+		return 0;
+	}
+	priv = client->cl_priv;
+	if (!priv)
+		return -EINVAL;
+	spin_lock_irqsave(&priv->lock, flags);
+	if (priv->closing) {
+		spin_unlock_irqrestore(&priv->lock, flags);
+		return -ESHUTDOWN;
+	}
+	list_for_each_entry(ref, &storage->clients, entry) {
+		if (ref->client == client) {
+			pkt->cl = client;
+			spin_unlock_irqrestore(&priv->lock, flags);
+			return 0;
+		}
+	}
+	spin_unlock_irqrestore(&priv->lock, flags);
+	ref = kzalloc(sizeof(*ref), GFP_KERNEL);
+	if (!ref)
+		return -ENOMEM;
+	spin_lock_irqsave(&priv->lock, flags);
+	if (priv->closing) {
+		spin_unlock_irqrestore(&priv->lock, flags);
+		kfree(ref);
+		return -ESHUTDOWN;
+	}
+	refcount_inc(&priv->refs);
+	spin_unlock_irqrestore(&priv->lock, flags);
+	ref->client = client;
+	list_add_tail(&ref->entry, &storage->clients);
+	pkt->cl = client;
+	return 0;
+}
+EXPORT_SYMBOL(cmdq_pkt_set_client);
+
+void cmdq_pkt_get(struct cmdq_pkt *pkt)
+{
+	struct cmdq_pkt_storage *storage = container_of(pkt, struct cmdq_pkt_storage, pkt);
+
+	refcount_inc(&storage->refs);
+}
+EXPORT_SYMBOL(cmdq_pkt_get);
+
+void cmdq_pkt_put(struct cmdq_pkt *pkt)
+{
+	struct cmdq_pkt_storage *storage = container_of(pkt, struct cmdq_pkt_storage, pkt);
+
+	if (refcount_dec_and_test(&storage->refs))
+		queue_work(cmdq_pkt_destroy_wq, &pkt->destroy_work);
+}
+EXPORT_SYMBOL(cmdq_pkt_put);
+
+static void cmdq_pkt_release_clients(struct cmdq_pkt *pkt)
+{
+	struct cmdq_pkt_storage *storage = container_of(pkt, struct cmdq_pkt_storage, pkt);
+	struct cmdq_pkt_client_ref *ref, *tmp;
+
+	list_for_each_entry_safe(ref, tmp, &storage->clients, entry) {
+		list_del(&ref->entry);
+		cmdq_client_put(ref->client);
+		kfree(ref);
+	}
+}
 
 struct cmdq_instruction {
 	u16 arg_c:16;
@@ -528,6 +666,7 @@ struct cmdq_client *cmdq_mbox_create(struct device *dev, int index)
 	if (!client)
 		return ERR_PTR(-ENOMEM);
 
+	mutex_init(&client->chan_mutex);
 	client->client.dev = dev;
 	client->client.tx_block = false;
 	client->client.knows_txdone = true;
@@ -553,6 +692,7 @@ struct cmdq_client *cmdq_mbox_create(struct device *dev, int index)
 	client->share_dev = device;
 	iommu = of_parse_phandle(device->of_node, "iommus", 0);
 	client->use_iommu = iommu ? true : false;
+	of_node_put(iommu);
 
 	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
 	if (!priv) {
@@ -560,9 +700,18 @@ struct cmdq_client *cmdq_mbox_create(struct device *dev, int index)
 		return ERR_PTR(-ENOMEM);
 	}
 
+	refcount_set(&priv->refs, 1);
+	spin_lock_init(&priv->lock);
+	priv->client = client;
+	INIT_WORK(&priv->close_work, cmdq_client_close_work);
+	INIT_WORK(&priv->free_work, cmdq_client_free_work);
 	priv->pool_limit = CMDQ_MBOX_BUF_LIMIT;
-	priv->flushq = create_singlethread_workqueue("cmdq_flushq");
 	client->cl_priv = (void *)priv;
+	priv->flushq = create_singlethread_workqueue("cmdq_flushq");
+	if (!priv->flushq) {
+		cmdq_mbox_destroy(client);
+		return ERR_PTR(-ENOMEM);
+	}
 
 	mutex_init(&client->chan_mutex);
 
@@ -580,6 +729,7 @@ struct cmdq_client *virtio_cmdq_mbox_create(struct device *dev, int index)
 	if (!client)
 		return ERR_PTR(-ENOMEM);
 
+	mutex_init(&client->chan_mutex);
 	client->client.dev = dev;
 	client->client.tx_block = false;
 	client->chan = mbox_request_channel(&client->client, index);
@@ -598,9 +748,18 @@ struct cmdq_client *virtio_cmdq_mbox_create(struct device *dev, int index)
 		return ERR_PTR(-ENOMEM);
 	}
 
+	refcount_set(&priv->refs, 1);
+	spin_lock_init(&priv->lock);
+	priv->client = client;
+	INIT_WORK(&priv->close_work, cmdq_client_close_work);
+	INIT_WORK(&priv->free_work, cmdq_client_free_work);
 	priv->pool_limit = CMDQ_MBOX_BUF_LIMIT;
-	priv->flushq = create_singlethread_workqueue("cmdq_flushq");
 	client->cl_priv = (void *)priv;
+	priv->flushq = create_singlethread_workqueue("cmdq_flushq");
+	if (!priv->flushq) {
+		cmdq_mbox_destroy(client);
+		return ERR_PTR(-ENOMEM);
+	}
 
 	mutex_init(&client->chan_mutex);
 
@@ -1247,6 +1406,7 @@ struct cmdq_pkt_buffer *cmdq_pkt_alloc_buf(struct cmdq_pkt *pkt)
 		cmdq_log("%s cl is NULL, use pkt->dev", __func__);
 		iommu = of_parse_phandle(device->of_node, "iommus", 0);
 		use_iommu = iommu?true:false;
+		of_node_put(iommu);
 	} else {
 		cmdq_err("pkt->dev is NULL");
 		kfree(buf);
@@ -1474,11 +1634,25 @@ EXPORT_SYMBOL(cmdq_pkt_add_cmd_buffer);
 
 void cmdq_mbox_destroy(struct cmdq_client *client)
 {
-	if (client->backup_va)
-		cmdq_mbox_buf_free(client, client->backup_va, client->backup_pa);
-	mbox_free_channel(client->chan);
-	kfree(client->cl_priv);
-	kfree(client);
+	struct client_priv *priv;
+	unsigned long flags;
+
+	if (IS_ERR_OR_NULL(client))
+		return;
+	priv = client->cl_priv;
+	if (!priv) {
+		mbox_free_channel(client->chan);
+		kfree(client);
+		return;
+	}
+	spin_lock_irqsave(&priv->lock, flags);
+	if (priv->closing) {
+		spin_unlock_irqrestore(&priv->lock, flags);
+		return;
+	}
+	priv->closing = true;
+	spin_unlock_irqrestore(&priv->lock, flags);
+	queue_work(system_unbound_wq, &priv->close_work);
 }
 EXPORT_SYMBOL(cmdq_mbox_destroy);
 
@@ -1500,14 +1674,25 @@ EXPORT_SYMBOL(cmdq_pkt_create_with_id);
 struct cmdq_pkt *cmdq_pkt_create(struct cmdq_client *client)
 {
 	struct cmdq_pkt *pkt;
+	struct cmdq_pkt_storage *storage;
+	int err;
 #if IS_ENABLED(CONFIG_MTK_CMDQ_DEBUG)
 	u64 start = sched_clock(), end[3];
 	u32 end_cnt = 0;
 #endif
 
-	pkt = kzalloc(sizeof(*pkt), GFP_KERNEL);
-	if (!pkt)
+	storage = kzalloc(sizeof(*storage), GFP_KERNEL);
+	if (!storage)
 		return ERR_PTR(-ENOMEM);
+	pkt = &storage->pkt;
+	refcount_set(&storage->refs, 1);
+	INIT_LIST_HEAD(&storage->clients);
+	INIT_WORK(&pkt->destroy_work, cmdq_pkt_destroy_work);
+	err = cmdq_pkt_set_client(pkt, client);
+	if (err) {
+		kfree(storage);
+		return ERR_PTR(err);
+	}
 	pkt->debug_id = UINT_MAX;
 #if IS_ENABLED(CONFIG_MTK_CMDQ_DEBUG)
 	end[end_cnt++] = sched_clock();
@@ -1601,6 +1786,7 @@ static void cmdq_pkt_destroy_work(struct work_struct *work_item)
 		cmdq_sec_helper->sec_pkt_free_data_fp(pkt);
 #endif
 #endif
+	cmdq_pkt_release_clients(pkt);
 	kfree(pkt);
 #if IS_ENABLED(CONFIG_MTK_CMDQ_DEBUG)
 	end[end_cnt] = sched_clock();
@@ -1619,140 +1805,53 @@ void cmdq_pkt_ref_destroy(struct kref *ref)
 	struct cmdq_pkt *pkt = item->pkt;
 
 	if (pkt) {
-		INIT_WORK(&pkt->destroy_work, cmdq_pkt_destroy_work);
-		queue_work(cmdq_pkt_destroy_wq, &pkt->destroy_work);
+		cmdq_pkt_put(pkt);
 	} else
 		cmdq_err("%s pkt is null", __func__);
 }
 EXPORT_SYMBOL(cmdq_pkt_ref_destroy);
 #endif
 
-void cmdq_pkt_destroy_no_wq(struct cmdq_pkt *pkt)
+static void cmdq_pkt_destroy_request(struct cmdq_pkt *pkt, bool synchronous)
 {
-	struct cmdq_client *client = pkt->cl;
-#if IS_ENABLED(CONFIG_MTK_CMDQ_DEBUG)
-	u64 start = sched_clock(), end[3];
-	u32 end_cnt = 0;
-#endif
-	s32 hwid, thd;
-#if IS_ENABLED(CONFIG_VHOST_CMDQ)
-	struct cmdq_flush_item *item = pkt->flush_item;
-#endif
+	struct cmdq_pkt_storage *storage;
+	struct cmdq_client *client;
 
-	cmdq_log("%s pkt:%p ", __func__, pkt);
-	if (client) {
-		mutex_lock(&client->chan_mutex);
-		hwid = (s32)cmdq_util_get_hw_id((u32)cmdq_mbox_get_base_pa(client->chan));
-		thd = (s32)cmdq_mbox_chan_id(client->chan);
-		cmdq_trace_begin("%s hwid:%d thrd:%d pkt:%p",
-			__func__, hwid, thd, pkt);
-	} else
-		cmdq_trace_begin("%s pkt:%p", __func__, pkt);
-#if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
-	if (cmdq_pkt_is_exec(pkt)) {
-		if (client && client->chan) {
-			s32 thread_id = cmdq_mbox_chan_id(client->chan);
-
-			cmdq_err("invalid destroy, pkt:%p thd:%d", pkt, thread_id);
-		} else
-			cmdq_err("invalid pkt_destroy, pkt:0x%p", pkt);
-		dump_stack();
-	}
-#endif
-	if (client)
-		mutex_unlock(&client->chan_mutex);
-
+	if (IS_ERR_OR_NULL(pkt))
+		return;
+	storage = container_of(pkt, struct cmdq_pkt_storage, pkt);
+	if (test_and_set_bit(0, &storage->state))
+		return;
+	client = pkt->cl;
 	pkt->task_alive = false;
 	cmdq_set_thrd_pkt_id(pkt, false);
-#if IS_ENABLED(CONFIG_VHOST_CMDQ)
-	if (item)
-		kref_put(&item->refcnt, cmdq_pkt_ref_destroy);
-	else
-		cmdq_msg("%s pkt flush item is invalid", __func__);
-#else
-#if IS_ENABLED(CONFIG_MTK_CMDQ_DEBUG)
-	end[end_cnt++] = sched_clock();
-#endif
-	cmdq_pkt_free_buf(pkt);
-#if IS_ENABLED(CONFIG_MTK_CMDQ_DEBUG)
-	end[end_cnt++] = sched_clock();
-#endif
-	kfree(pkt->flush_item);
-#if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
-#ifdef CMDQ_SECURE_SUPPORT
-	if (pkt->sec_data)
-		cmdq_sec_helper->sec_pkt_free_data_fp(pkt);
-#endif
-#endif
-	kfree(pkt);
-#endif
 	cmdq_set_pkt_size(client, false);
-#if IS_ENABLED(CONFIG_MTK_CMDQ_DEBUG)
-	end[end_cnt] = sched_clock();
+#if IS_ENABLED(CONFIG_VHOST_CMDQ)
+	if (pkt->flush_item) {
+		struct cmdq_flush_item *item = pkt->flush_item;
 
-	if (end[end_cnt] - start >= 4000000) /* 4 ms*/
-		cmdq_msg("%s cost time %llu trace:%llu free buf:%llu kfree:%llu ns",
-			__func__, end[end_cnt] - start, end[0] - start,
-			end[1] - end[0], end[2] - end[1]);
+		kref_put(&item->refcnt, cmdq_pkt_ref_destroy);
+		return;
+	}
 #endif
-	cmdq_trace_end();
+	if (refcount_dec_and_test(&storage->refs)) {
+		if (synchronous)
+			cmdq_pkt_destroy_work(&pkt->destroy_work);
+		else
+			queue_work(cmdq_pkt_destroy_wq, &pkt->destroy_work);
+	}
+}
+
+void cmdq_pkt_destroy_no_wq(struct cmdq_pkt *pkt)
+{
+	/* In-flight owners defer the release; an idle packet is freed synchronously. */
+	cmdq_pkt_destroy_request(pkt, true);
 }
 EXPORT_SYMBOL(cmdq_pkt_destroy_no_wq);
 
 void cmdq_pkt_destroy(struct cmdq_pkt *pkt)
 {
-	struct cmdq_client *client = pkt->cl;
-	u64 start = sched_clock(), diff;
-#if IS_ENABLED(CONFIG_VHOST_CMDQ)
-	struct cmdq_flush_item *item = pkt->flush_item;
-	s32 thd = (s32)cmdq_mbox_chan_id(client->chan);
-#endif
-
-#if IS_ENABLED(CONFIG_VIRTIO_CMDQ)
-	if (client && is_virtio_client(client))
-		virtio_cmdq_pkt_destroy(pkt);
-#elif IS_ENABLED(CONFIG_VHOST_CMDQ)
-	if (client && client->is_virtio)
-		vhost_cmdq_platform->vhost_cmdq_pkt_destroy(pkt);
-#endif
-
-	cmdq_log("%s pkt:%p ", __func__, pkt);
-	if (client)
-		mutex_lock(&client->chan_mutex);
-#if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
-	if (cmdq_pkt_is_exec(pkt)) {
-		if (client && client->chan) {
-			s32 thread_id = cmdq_mbox_chan_id(client->chan);
-
-			cmdq_err("invalid destroy, pkt:%p thd:%d", pkt, thread_id);
-		} else
-			cmdq_err("invalid pkt_destroy, pkt:0x%p", pkt);
-		dump_stack();
-	}
-#endif
-	if (client)
-		mutex_unlock(&client->chan_mutex);
-
-	pkt->task_alive = false;
-	cmdq_set_thrd_pkt_id(pkt, false);
-
-#if IS_ENABLED(CONFIG_VHOST_CMDQ)
-	if (item)
-		kref_put(&item->refcnt, cmdq_pkt_ref_destroy);
-	else {
-		INIT_WORK(&pkt->destroy_work, cmdq_pkt_destroy_work);
-		queue_work(cmdq_pkt_destroy_wq, &pkt->destroy_work);
-	}
-#else
-	INIT_WORK(&pkt->destroy_work, cmdq_pkt_destroy_work);
-	queue_work(cmdq_pkt_destroy_wq, &pkt->destroy_work);
-#endif
-
-	diff = sched_clock() - start;
-	if (diff >= 4000000) /* 4 ms*/
-		cmdq_msg("%s cost time %llu ms ", __func__, div_u64(diff, 1000000));
-
-	cmdq_set_pkt_size(client, false);
+	cmdq_pkt_destroy_request(pkt, false);
 }
 EXPORT_SYMBOL(cmdq_pkt_destroy);
 
@@ -1957,8 +2056,7 @@ s32 cmdq_pkt_read(struct cmdq_pkt *pkt, struct cmdq_base *clt_base,
 		subsys = cmdq_subsys_base_to_id(clt_base, src_addr);
 		if (subsys >= 0)
 			return cmdq_pkt_read_reg(pkt,
-				clt_base->subsys[subsys].id,
-				CMDQ_GET_REG_OFFSET(src_addr), dst_reg_idx);
+				subsys, CMDQ_GET_REG_OFFSET(src_addr), dst_reg_idx);
 	}
 
 	return cmdq_pkt_read_addr(pkt, src_addr, dst_reg_idx);
@@ -2372,6 +2470,7 @@ s32 cmdq_pkt_copy(struct cmdq_pkt *dst, struct cmdq_pkt *src)
 	struct cmdq_pkt_buffer *buf, *new, *tmp;
 	struct completion cmplt;
 	struct device *dev = dst->dev;
+	struct device *share_dev = dst->share_dev;
 	void *cl = dst->cl;
 	u64 *va;
 	u32 cmd_size, copy_size;
@@ -2391,6 +2490,11 @@ s32 cmdq_pkt_copy(struct cmdq_pkt *dst, struct cmdq_pkt *src)
 	memcpy(dst, src, sizeof(*dst));
 	memcpy(&dst->cmplt, &cmplt, sizeof(cmplt));
 	memcpy(&dst->buf, &entry, sizeof(entry));
+	dst->cl = cl;
+	dst->dev = dev;
+	dst->share_dev = share_dev;
+	memset(&dst->cur_pool, 0, sizeof(dst->cur_pool));
+	INIT_WORK(&dst->destroy_work, cmdq_pkt_destroy_work);
 	dst->debug_id = debug_id;
 	dst->buf_cnt = buf_cnt;
 	dst->flush_item = NULL;
@@ -2597,13 +2701,13 @@ EXPORT_SYMBOL(cmdq_pkt_write_dummy);
 s32 cmdq_pkt_write_indriect(struct cmdq_pkt *pkt, struct cmdq_base *clt_base,
 	dma_addr_t addr, u16 src_reg_idx, u32 mask)
 {
-	const u32 base = CMDQ_GET_ADDR_H(addr) ? 0 : addr & 0xFFFF0000;
-	s32 subsys;
+	s32 subsys = -EINVAL;
 
-	subsys = cmdq_subsys_base_to_id(clt_base, base);
+	if (!CMDQ_GET_ADDR_H(addr))
+		subsys = cmdq_subsys_base_to_id(clt_base, addr);
 	if (subsys >= 0) {
 		return cmdq_pkt_write_reg(pkt, subsys,
-			base, src_reg_idx, mask);
+			CMDQ_GET_REG_OFFSET(addr), src_reg_idx, mask);
 	}
 
 	return cmdq_pkt_write_reg_addr(pkt, addr, src_reg_idx, mask);
@@ -2633,10 +2737,10 @@ EXPORT_SYMBOL(cmdq_pkt_write_reg_indriect);
 s32 cmdq_pkt_write(struct cmdq_pkt *pkt, struct cmdq_base *clt_base,
 	dma_addr_t addr, u32 value, u32 mask)
 {
-	const u32 base = CMDQ_GET_ADDR_H(addr) ? 0 : addr & 0xFFFF0000;
-	s32 subsys;
+	s32 subsys = -EINVAL;
 
-	subsys = cmdq_subsys_base_to_id(clt_base, base);
+	if (!CMDQ_GET_ADDR_H(addr))
+		subsys = cmdq_subsys_base_to_id(clt_base, addr);
 	if (subsys >= 0) {
 		return cmdq_pkt_write_value(pkt, subsys,
 			CMDQ_GET_REG_OFFSET(addr), value, mask);
@@ -4165,7 +4269,7 @@ done:
 }
 #endif
 
-s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
+static s32 cmdq_pkt_flush_async_impl(struct cmdq_pkt *pkt,
 	cmdq_async_flush_cb cb, void *data)
 {
 #if IS_ENABLED(CONFIG_MTK_CMDQ_DEBUG)
@@ -4286,6 +4390,10 @@ s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
 	end[end_cnt++] = sched_clock();
 #endif
 	mutex_lock(&client->chan_mutex);
+	if (cmdq_client_is_closing(client)) {
+		mutex_unlock(&client->chan_mutex);
+		return -ESHUTDOWN;
+	}
 	pkt->retry_cnt = 0;
 	do {
 		err = mbox_send_message(client->chan, pkt);
@@ -4322,6 +4430,16 @@ s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
 
 	return err;
 }
+s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt, cmdq_async_flush_cb cb, void *data)
+{
+	int err;
+
+	cmdq_pkt_get(pkt);
+	err = cmdq_pkt_flush_async_impl(pkt, cb, data);
+	cmdq_pkt_put(pkt);
+	return err;
+}
+
 EXPORT_SYMBOL(cmdq_pkt_flush_async);
 
 #if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
@@ -4473,6 +4591,7 @@ static void cmdq_pkt_flush_q_wait_work(struct work_struct *w)
 		item_q->cb(data);
 	}
 	cmdq_trace_end("%s pkt:%p", __func__, item_q->pkt);
+	cmdq_pkt_put(item_q->pkt);
 	kfree(item_q);
 }
 #else
@@ -4485,6 +4604,7 @@ static void cmdq_pkt_flush_q_cb_work(struct work_struct *w)
 	data.data = item_q->data;
 	data.err = item_q->err;
 	item_q->cb(data);
+	cmdq_pkt_put(item_q->pkt);
 	kfree(item_q);
 }
 #endif
@@ -4512,6 +4632,7 @@ s32 cmdq_pkt_flush_threaded(struct cmdq_pkt *pkt,
 	item_q->cb = cb;
 	item_q->data = data;
 	item_q->pkt = pkt;
+	cmdq_pkt_get(pkt);
 
 #if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
 
@@ -4521,10 +4642,17 @@ s32 cmdq_pkt_flush_threaded(struct cmdq_pkt *pkt,
 		struct cmdq_cb_data data = {.data = item_q, .err = 0};
 
 		cmdq_pkt_flush_q_cb(data);
+	} else {
+		cmdq_pkt_put(pkt);
+		kfree(item_q);
 	}
 #else
 	INIT_WORK(&item_q->work, cmdq_pkt_flush_q_cb_work);
 	err = cmdq_pkt_flush_async(pkt, cmdq_pkt_flush_q_cb, item_q);
+	if (err < 0) {
+		cmdq_pkt_put(pkt);
+		kfree(item_q);
+	}
 #endif
 
 	diff = sched_clock() - start;

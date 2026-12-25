@@ -2616,6 +2616,15 @@ static int ufs_mtk_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	if (host->legacy_sip)
 		ufs_mtk_legacy_vreg_set_lpm(hba, false);
 
+	/* Error handling owns the reset after restoring the host supplies.
+	 * Do not attempt a second link recovery from its power-prepare hook:
+	 * a failed nested reset marks the host dead before EH can retry it.
+	 */
+	if (!hba->pm_op_in_progress &&
+	    (hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL ||
+	     ufsm_eh_in_progress(hba) || hba->force_reset))
+		return 0;
+
 	if (ufshcd_is_link_hibern8(hba)) {
 		err = ufs_mtk_link_set_hpm(hba);
 		if (err)
@@ -2624,10 +2633,14 @@ static int ufs_mtk_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 
 	return 0;
 fail:
+	if (!hba->pm_op_in_progress &&
+	    (hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL ||
+	     ufsm_eh_in_progress(hba) || hba->force_reset))
+		return err;
 
 	/*
-	 * Should not return fail if platform(parent) dev is resume,
-	 * which power, clock and mtcmos is all turn on.
+	 * A normal PM callback may recover the link after restoring host power.
+	 * Propagate a failed recovery so the core cannot report a live link.
 	 */
 	err = ufshcd_link_recovery(hba);
 	if (err) {
@@ -2637,7 +2650,7 @@ fail:
 			hba->dev->power.runtime_error);
 	}
 
-	return 0; /* cannot return fail, else IO hang */
+	return err;
 }
 
 static void ufs_mtk_dbg_register_dump(struct ufs_hba *hba)

@@ -438,7 +438,7 @@ static const struct regname *get_all_mt6895_regnames(void)
 	return rn;
 }
 
-static void init_regbase(void)
+static int init_regbase(void)
 {
 	int i;
 
@@ -447,7 +447,19 @@ static void init_regbase(void)
 			continue;
 
 		rb[i].virt = ioremap(rb[i].phys, 0x1000);
+		if (!rb[i].virt)
+			goto err_unmap;
 	}
+	return 0;
+
+err_unmap:
+	while (--i >= 0) {
+		if (rb[i].virt) {
+			iounmap(rb[i].virt);
+			rb[i].virt = NULL;
+		}
+	}
+	return -ENOMEM;
 }
 
 /*
@@ -677,7 +689,11 @@ static struct clkchk_ops clkchk_mt6895_ops = {
 static int clk_chk_mt6895_probe(struct platform_device *pdev)
 {
 
-	init_regbase();
+	int ret;
+
+	ret = init_regbase();
+	if (ret)
+		return ret;
 
 	set_clkchk_notify();
 
@@ -703,6 +719,7 @@ static struct platform_driver clk_chk_mt6895_drv = {
 	.driver = {
 		.name = "clk-chk-mt6895",
 		.owner = THIS_MODULE,
+		.suppress_bind_attrs = true,
 		.pm = &clk_chk_dev_pm_ops,
 		.of_match_table = of_match_clkchk_mt6895,
 	},
@@ -717,11 +734,7 @@ static int __init clkchk_mt6895_init(void)
 	return platform_driver_register(&clk_chk_mt6895_drv);
 }
 
-static void __exit clkchk_mt6895_exit(void)
-{
-	platform_driver_unregister(&clk_chk_mt6895_drv);
-}
 
 subsys_initcall(clkchk_mt6895_init);
-module_exit(clkchk_mt6895_exit);
+/* Published diagnostic callbacks have permanent module lifetime. */
 MODULE_LICENSE("GPL");

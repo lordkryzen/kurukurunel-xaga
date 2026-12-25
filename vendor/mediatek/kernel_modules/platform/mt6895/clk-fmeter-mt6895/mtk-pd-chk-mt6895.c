@@ -770,6 +770,7 @@ static struct platform_driver pd_chk_mt6895_drv = {
 	.driver = {
 		.name = "pd-chk-mt6895",
 		.owner = THIS_MODULE,
+		.suppress_bind_attrs = true,
 		.pm = &pdchk_dev_pm_ops,
 		.of_match_table = of_match_pdchk_mt6895,
 	},
@@ -784,11 +785,7 @@ static int __init pd_chk_init(void)
 	return platform_driver_register(&pd_chk_mt6895_drv);
 }
 
-static void __exit pd_chk_exit(void)
-{
-	platform_driver_unregister(&pd_chk_mt6895_drv);
-}
 
 subsys_initcall(pd_chk_init);
-module_exit(pd_chk_exit);
+/* Published diagnostic callbacks have permanent module lifetime. */
 MODULE_LICENSE("GPL");

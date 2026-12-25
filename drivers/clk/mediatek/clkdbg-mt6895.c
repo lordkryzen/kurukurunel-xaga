@@ -740,6 +740,7 @@ static struct platform_driver clk_dbg_mt6895_drv = {
 	.driver = {
 		.name = "clk-dbg-mt6895",
 		.owner = THIS_MODULE,
+		.suppress_bind_attrs = true,
 	},
 };
 
@@ -752,11 +753,7 @@ static int __init clkdbg_mt6895_init(void)
 	return clk_dbg_driver_register(&clk_dbg_mt6895_drv, "clk-dbg-mt6895");
 }
 
-static void __exit clkdbg_mt6895_exit(void)
-{
-	platform_driver_unregister(&clk_dbg_mt6895_drv);
-}
 
 subsys_initcall(clkdbg_mt6895_init);
-module_exit(clkdbg_mt6895_exit);
+/* Published diagnostic callbacks have permanent module lifetime. */
 MODULE_LICENSE("GPL");

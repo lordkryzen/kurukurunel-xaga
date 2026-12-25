@@ -1427,6 +1427,8 @@ void cmdq_util_devapc_dump(void)
 	cmdq_util_msg("%s mbox cnt:%u", __func__, util.mbox_cnt);
 	cmdq_set_alldump(true);
 	for (i = 0; i < util.mbox_cnt; i++) {
+		if (!util.cmdq_mbox[i])
+			continue;
 		cmdq_mbox_dump_dbg(util.cmdq_mbox[i], NULL, true);
 		cmdq_thread_dump_all(util.cmdq_mbox[i], true, true, false);
 	}
@@ -1448,20 +1450,26 @@ void cmdq_util_dump_fast_mtcmos(void)
 	u32 i;
 
 	for (i = 0; i < util.mbox_cnt; i++)
-		cmdq_mbox_dump_fast_mtcmos(util.cmdq_mbox[i]);
+		if (util.cmdq_mbox[i])
+			cmdq_mbox_dump_fast_mtcmos(util.cmdq_mbox[i]);
 }
 EXPORT_SYMBOL(cmdq_util_dump_fast_mtcmos);
 
 void cmdq_util_track_ctrl(void *cmdq, phys_addr_t base, bool sec, u8 hwid)
 {
-	cmdq_msg("%s cmdq:%p sec:%s", __func__, cmdq, sec ? "true" : "false");
-	if (sec) {
-		util.cmdq_sec_mbox[hwid] = cmdq;
-		util.mbox_sec_cnt++;
-	} else {
-		util.cmdq_mbox[hwid] = cmdq;
-		util.mbox_cnt++;
+	void **controllers = sec ? util.cmdq_sec_mbox : util.cmdq_mbox;
+	u32 *count = sec ? &util.mbox_sec_cnt : &util.mbox_cnt;
+
+	if (hwid >= ARRAY_SIZE(util.cmdq_mbox)) {
+		cmdq_err("invalid controller hardware ID: %u", hwid);
+		return;
 	}
+
+	cmdq_msg("%s cmdq:%p sec:%s", __func__, cmdq, sec ? "true" : "false");
+	controllers[hwid] = cmdq;
+	*count = ARRAY_SIZE(util.cmdq_mbox);
+	while (*count && !controllers[*count - 1])
+		(*count)--;
 }
 EXPORT_SYMBOL(cmdq_util_track_ctrl);
 

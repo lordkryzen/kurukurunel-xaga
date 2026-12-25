@@ -1,0 +1,3 @@
+ccflags-y += -I$(srctree) -I$(srctree)/drivers/misc/mediatek/masp/asfv3/inc -I$(srctree)/drivers/misc/mediatek/include
+obj-m := sec.o
+sec-y := sec_boot_core.o sec_mod_core.o sec_osal.o sec_mod.o sec_lib.o sec_ao.o

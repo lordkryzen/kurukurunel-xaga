@@ -6,13 +6,16 @@
 #include <linux/of_fdt.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/mutex.h>
+#include <linux/io.h>
 
 #include "sec_ao.h"
 #include "sec_boot_lib.h"
 
 #define MOD                         "MASP"
 
-void __iomem *sec_ao_base;
+static void __iomem *sec_ao_base;
+static DEFINE_MUTEX(sec_ao_lock);
 #define BOOT_MISC2       (sec_ao_base + 0x088)
 #define MISC_LOCK_KEY    (sec_ao_base + 0x100)
 #define RST_CON          (sec_ao_base + 0x108)
@@ -35,8 +38,10 @@ int masp_hal_set_dm_verity_error(void)
 	struct device_node *np_secao = NULL;
 	unsigned int rst_con = 0;
 	unsigned int reg_val = 0;
+	struct resource res;
 	const char *compatible = security_ao_ids[0].compatible;
 
+	mutex_lock(&sec_ao_lock);
 	/* get security ao base address */
 	if (!sec_ao_base) {
 		np_secao = of_find_compatible_node(NULL,
@@ -44,13 +49,22 @@ int masp_hal_set_dm_verity_error(void)
 						   compatible);
 		if (!np_secao) {
 			pr_notice("[%s] security ao node not found\n", MOD);
-			return -ENXIO;
+			ret = -ENXIO;
+			goto out;
 		}
 
-		sec_ao_base = (void __iomem *)of_iomap(np_secao, 0);
+		ret = of_address_to_resource(np_secao, 0, &res);
+		if (ret || resource_size(&res) < 0x10c) {
+			of_node_put(np_secao);
+			ret = ret ? ret : -EINVAL;
+			goto out;
+		}
+		sec_ao_base = of_iomap(np_secao, 0);
+		of_node_put(np_secao);
 		if (!sec_ao_base) {
 			pr_notice("[%s] security ao register remapping failed\n", MOD);
-			return -ENXIO;
+			ret = -ENXIO;
+			goto out;
 		}
 	}
 
@@ -69,7 +83,20 @@ int masp_hal_set_dm_verity_error(void)
 
 	pr_notice("[%s] boot_misc2 after set dm-verity error flag = 0x%x\n", MOD, __raw_readl((const void *)BOOT_MISC2));
 
+
+out:
+	mutex_unlock(&sec_ao_lock);
 	return ret;
 	// LCOV_EXCL_STOP
 }
 
+
+void masp_hal_release_dm_verity_mapping(void)
+{
+	mutex_lock(&sec_ao_lock);
+	if (sec_ao_base) {
+		iounmap(sec_ao_base);
+		sec_ao_base = NULL;
+	}
+	mutex_unlock(&sec_ao_lock);
+}

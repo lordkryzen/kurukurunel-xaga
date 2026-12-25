@@ -707,6 +707,10 @@ static s32 cmdq_mdp_lock_thread(struct cmdqRecStruct *handle)
 			__func__, thread, engine_flag);
 		return TASK_STATE_ERROR;
 	}
+	/* assign client since mdp acquire thread after create pkt */
+	if (cmdq_pkt_set_client(handle->pkt, cmdq_helper_mbox_client(thread)))
+		return TASK_STATE_ERROR;
+
 	/* engine clocks enable flag decide here but call clock on before flush
 	 * common clock enable here to avoid disable when mdp engines still
 	 * need use for later tasks
@@ -724,8 +728,6 @@ static s32 cmdq_mdp_lock_thread(struct cmdqRecStruct *handle)
 	mdp_ctx.thread[thread].allow_dispatch = true;
 	mdp_ctx.thread[thread].task_count++;
 
-	/* assign client since mdp acquire thread after create pkt */
-	handle->pkt->cl = cmdq_helper_mbox_client(thread);
 
 	if (!handle->secData.is_secure)
 		cmdq_mbox_enable(((struct cmdq_client *) handle->pkt->cl)->chan);
@@ -1335,7 +1337,7 @@ static s32 cmdq_mdp_config_readback_thread(struct cmdqRecStruct *handle)
 			handle->pkt_rb = NULL;
 			return err;
 		}
-		handle->pkt_rb->cl = (void *)cl_rb;
+
 	}
 	return 0;
 }
@@ -1401,7 +1403,9 @@ s32 cmdq_mdp_handle_sec_setup(struct cmdqSecDataStruct *secData,
 		CMDQ_ERR("%s: secure client is invalid, thread:%d\n", __func__, handle->thread);
 		return -EINVAL;
 	}
-	handle->pkt->cl = (void *)cl;
+	err = cmdq_pkt_set_client(handle->pkt, cl);
+	if (err)
+		return err;
 	handle->pkt->dev = cl->chan->mbox->dev;
 
 	if (secData->ispMeta.ispBufs[0].size) {

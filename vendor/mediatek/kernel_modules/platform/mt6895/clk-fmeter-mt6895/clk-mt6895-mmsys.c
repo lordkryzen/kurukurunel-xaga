@@ -363,7 +363,7 @@ static const struct mtk_gate mm1_clks[] = {
 	GATE_MM12(CLK_MM1_DISP_DP_INTF0, "mm1_dp_clk",
 			"disp1_ck"/* parent */, 1),
 	GATE_MM12(CLK_MM1_SIG_EMI, "mm1_sig_emi",
-			"hf_fdisp2_ck"/* parent */, 11),
+			"disp1_ck"/* parent */, 11),
 };
 
 static const struct mtk_clk_desc mm1_mcd = {

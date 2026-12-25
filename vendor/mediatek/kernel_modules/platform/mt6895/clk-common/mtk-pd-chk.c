@@ -48,14 +48,6 @@ static bool is_in_pd_list(unsigned int id)
 	return pdchk_ops->is_in_pd_list(id);
 }
 
-static void pd_debug_dump(unsigned int id, unsigned int pwr_sta)
-{
-	if (pdchk_ops == NULL || pdchk_ops->debug_dump == NULL)
-		return;
-
-	pdchk_ops->debug_dump(id, pwr_sta);
-}
-
 void pdchk_debug_dump(void)
 {
 	if (pdchk_ops == NULL || pdchk_ops->external_dump == NULL)
@@ -347,8 +339,10 @@ static int pdchk_dev_pm_suspend_no_irq(struct device *dev)
 {
 	atomic_inc(&check_enabled);
 	if (is_hwccf_mtcmos_on(BYPASS_CHECK_MM_MTCMOS)) {
-		if (!pdchk_is_retry_bug_on(false))
-			return -1;
+		if (!pdchk_is_retry_bug_on(false)) {
+			atomic_dec(&check_enabled);
+			return -EBUSY;
+		}
 
 		if (is_mtcmos_chk_bug_on())
 			pdchk_set_bug_on_stat(true);
@@ -376,8 +370,10 @@ static int pdchk_dev_pm_suspend(struct device *dev)
 {
 	atomic_inc(&check_enabled);
 	if (is_mtcmos_on()) {
-		if (!pdchk_is_retry_bug_on(false))
-			return -1;
+		if (!pdchk_is_retry_bug_on(false)) {
+			atomic_dec(&check_enabled);
+			return -EBUSY;
+		}
 
 		if (is_mtcmos_chk_bug_on())
 			pdchk_set_bug_on_stat(true);
@@ -504,11 +500,9 @@ static int mtk_pd_dbg_dump(struct notifier_block *nb,
 		}
 		break;
 	case GENPD_NOTIFY_ON:
-		if (pd_evt[nb->priority] == POWER_OFF_STA) {
-			/* dump devicelist belongs to current power domain */
-			pdchk_dump_enabled_power_domain(pds[nb->priority]);
-			pd_debug_dump(nb->priority, PD_PWR_ON);
-		}
+		/* genpd sends ON when a PRE_OFF transition is rolled back. */
+		if (pd_evt[nb->priority] == POWER_OFF_STA)
+			pr_debug("pd-%d off transition rolled back\n", nb->priority);
 		if (pd_evt[nb->priority] == POWER_ON_STA)
 			pd_log_dump(nb->priority, PD_PWR_ON);
 
@@ -516,11 +510,9 @@ static int mtk_pd_dbg_dump(struct notifier_block *nb,
 
 		break;
 	case GENPD_NOTIFY_OFF:
-		if (pd_evt[nb->priority] == POWER_ON_STA) {
-			/* dump devicelist belongs to current power domain */
-			pdchk_dump_enabled_power_domain(pds[nb->priority]);
-			pd_debug_dump(nb->priority, PD_PWR_OFF);
-		}
+		/* genpd sends OFF when a PRE_ON transition is rolled back. */
+		if (pd_evt[nb->priority] == POWER_ON_STA)
+			pr_debug("pd-%d on transition rolled back\n", nb->priority);
 		if (pd_evt[nb->priority] == POWER_OFF_STA)
 			pd_log_dump(nb->priority, PD_PWR_OFF);
 
@@ -595,38 +587,38 @@ static int set_genpd_notify(void)
 				r = snprintf(pd_dev_name, DEVN_LEN, "power-domain-chk-%d", i);
 			if (r < 0) {
 				pr_info("%s snprintf error(%d)\n", __func__, r);
+				of_node_put(node);
 				return r;
 			}
 			pd_pdev[i] = platform_device_alloc(pd_dev_name, 0);
 
 			if (!pd_pdev[i]) {
 				pr_notice("create pd-%d device fail\n", i);
+				of_node_put(node);
 				return -ENOMEM;
 			}
 
 			r = of_genpd_add_device(&pa, &pd_pdev[i]->dev);
-			if (r == -EINVAL) {
-				pr_notice("add pd device fail\n");
+			if (r) {
 				platform_device_put(pd_pdev[i]);
-				break;
-			} else if (r != 0)
-				pr_notice("%s(): of_genpd_add_device(%d)\n", __func__, r);
+				pd_pdev[i] = NULL;
+				if (r == -EINVAL)
+					break;
+				of_node_put(node);
+				return r;
+			}
 
 			pds[i] = pd_to_genpd(pd_pdev[i]->dev.pm_domain);
-			if (IS_ERR(pds[i])) {
-				pr_notice("pd-%d is err\n", i);
-				platform_device_put(pd_pdev[i]);
-				break;
+			if (IS_ERR_OR_NULL(pds[i])) {
+				r = pds[i] ? PTR_ERR(pds[i]) : -ENODEV;
+				goto err_detach_device;
 			}
 
 			mtk_pd_notifier[i].notifier_call = mtk_pd_dbg_dump;
 			mtk_pd_notifier[i].priority = i;
 			r = dev_pm_genpd_add_notifier(&pd_pdev[i]->dev, &mtk_pd_notifier[i]);
-			if (r) {
-				pr_notice("pd-%s notifier err\n", pds[i]->name);
-				platform_device_put(pd_pdev[i]);
-				break;
-			}
+			if (r)
+				goto err_detach_device;
 
 			pr_notice("pd-%s add to notifier\n", pds[i]->name);
 
@@ -642,11 +634,21 @@ static int set_genpd_notify(void)
 		pr_notice("%d\n", node_cnt);
 	} while (node && i < MAX_PD_NUM);
 
+	of_node_put(node);
+
 	if (!node_cnt) {
 		pr_notice("no power domain defined at dts node\n");
 		return -ENODEV;
 	}
 
+	return r;
+
+err_detach_device:
+	pm_genpd_remove_device(&pd_pdev[i]->dev);
+	platform_device_put(pd_pdev[i]);
+	pd_pdev[i] = NULL;
+	pds[i] = NULL;
+	of_node_put(node);
 	return r;
 }
 
@@ -683,7 +685,9 @@ void pdchk_common_init(const struct pdchk_ops *ops)
 
 	atomic_set(&check_enabled, 0);
 
-	set_genpd_notify();
+	i = set_genpd_notify();
+	if (i)
+		pr_warn("power-domain checker notifier setup failed: %d\n", i);
 }
 EXPORT_SYMBOL(pdchk_common_init);
 

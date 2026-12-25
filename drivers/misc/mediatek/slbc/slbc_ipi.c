@@ -657,10 +657,12 @@ int _slbc_request_buffer_scmi(void *ptr)
 		if (!ret) {
 			//pr_info("slbc request: paddr: %x, size: %d, ref: %d, empty: %d, ret: %d\n",
 			//rvalue.slbc_resv1, rvalue.slbc_resv2, rvalue.slbc_resv3, rvalue.slbc_resv4, rvalue.ret);
-			d->paddr = (void __iomem *)(long long)rvalue.slbc_resv1;
-			d->size = rvalue.slbc_resv2;
-			d->ref = rvalue.slbc_resv3;
 			ret = d->ret = rvalue.ret;
+			if (!ret) {
+				d->paddr = (void __iomem *)(long long)rvalue.slbc_resv1;
+				d->size = rvalue.slbc_resv2;
+				d->ref = rvalue.slbc_resv3;
+			}
 		} else {
 			pr_info("#@# %s(%d) return fail(%d)\n",
 					__func__, __LINE__, ret);
@@ -698,10 +700,12 @@ int _slbc_release_buffer_scmi(void *ptr)
 		if (!ret) {
 			//pr_info("slbc release: paddr: %x, size: %d, ref: %d, empty: %d, ret: %d\n",
 			//rvalue.slbc_resv1, rvalue.slbc_resv2, rvalue.slbc_resv3, rvalue.slbc_resv4, rvalue.ret);
-			d->paddr = (void __iomem *)(long long)rvalue.slbc_resv1;
-			d->size = rvalue.slbc_resv2;
-			d->ref = rvalue.slbc_resv3;
 			ret = d->ret = rvalue.ret;
+			if (!ret) {
+				d->paddr = (void __iomem *)(long long)rvalue.slbc_resv1;
+				d->size = rvalue.slbc_resv2;
+				d->ref = rvalue.slbc_resv3;
+			}
 		} else {
 			pr_info("#@# %s(%d) return fail(%d)\n",
 					__func__, __LINE__, ret);

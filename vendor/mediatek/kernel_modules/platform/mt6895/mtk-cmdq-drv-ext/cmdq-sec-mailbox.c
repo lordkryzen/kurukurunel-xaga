@@ -191,6 +191,7 @@ struct cmdq_sec {
 #endif
 	struct mutex mbox_mutex;
 	bool		pwr_control_by_mminfra;
+	bool		runtime_pm_enabled;
 	u32			mminfra_all_on_pwr_idx;
 };
 static atomic_t cmdq_path_res = ATOMIC_INIT(0);
@@ -198,6 +199,7 @@ static atomic_t cmdq_path_res_mtee = ATOMIC_INIT(0);
 
 u32 g_cmdq_cnt;
 static struct cmdq_sec *g_cmdq[4];
+static DEFINE_MUTEX(cmdq_sec_controller_lock);
 
 static const s32 cmdq_max_task_in_secure_thread[
 	CMDQ_MAX_SECURE_THREAD_COUNT] = {10, 10, 4, 10, 10};
@@ -544,6 +546,8 @@ void cmdq_sec_dump_thread_all(void *mbox_cmdq)
 
 static void cmdq_sec_task_done(struct cmdq_sec_task *task, s32 err)
 {
+	struct cmdq_pkt *pkt = task->pkt;
+
 	cmdq_log("%s done task:%p pkt:%p err:%d",
 		__func__, task, task->pkt, err);
 
@@ -561,6 +565,7 @@ static void cmdq_sec_task_done(struct cmdq_sec_task *task, s32 err)
 
 	list_del_init(&task->list_entry);
 	kfree(task);
+	cmdq_pkt_put(pkt);
 }
 
 static bool cmdq_sec_irq_handler(
@@ -570,7 +575,7 @@ static bool cmdq_sec_irq_handler(
 	struct cmdq_sec *cmdq =
 		container_of(thread->chan->mbox, struct cmdq_sec, mbox);
 	unsigned long flags;
-	s32 done;
+	s32 done, ret;
 
 	spin_lock_irqsave(&thread->chan->lock, flags);
 	if (thread->wait_cookie <= cookie)
@@ -629,14 +634,21 @@ static bool cmdq_sec_irq_handler(
 		/* for error task, cancel, callback and done */
 		memset(&cmdq->cancel, 0, sizeof(cmdq->cancel));
 		cmdq->cancel.throwAEE = true;
-		cmdq_sec_task_submit(cmdq, cur_task,
+		ret = cmdq_sec_task_submit(cmdq, cur_task,
 			CMD_CMDQ_TL_CANCEL_TASK, thread->idx, &cmdq->cancel,
 			((struct cmdq_sec_data *)
 				cur_task->pkt->sec_data)->mtee);
+		if (ret) {
+			cmdq_err("secure cancel failed:%d thread:%u; retain task", ret, thread->idx);
+			mod_timer(&thread->timeout, jiffies +
+				msecs_to_jiffies(thread->timeout_ms));
+			return false;
+		}
 
 		cb_data.err = err;
 		cb_data.data = cur_task->pkt->err_cb.data;
-		cur_task->pkt->err_cb.cb(cb_data);
+		if (cur_task->pkt->err_cb.cb)
+			cur_task->pkt->err_cb.cb(cb_data);
 
 		spin_lock_irqsave(&thread->chan->lock, flags);
 
@@ -820,7 +832,6 @@ static s32 cmdq_sec_irq_notify_start(struct cmdq_sec *cmdq)
 			return -EINVAL;
 		}
 
-		INIT_WORK(&cmdq->irq_notify_work, cmdq_sec_irq_notify_work);
 	}
 
 	cmdq_pkt_wfe(cmdq->clt_pkt, CMDQ_TOKEN_SECURE_THR_EOF);
@@ -1557,6 +1568,7 @@ void cmdq_sec_mbox_stop(struct cmdq_client *cl)
 	struct cmdq_sec_thread *thread =
 		(struct cmdq_sec_thread *)cl->chan->con_priv;
 	struct cmdq_sec_task *task;
+	int ret;
 
 	mutex_lock(&cmdq->exec_lock);
 	task = list_first_entry_or_null(
@@ -1571,9 +1583,15 @@ void cmdq_sec_mbox_stop(struct cmdq_client *cl)
 			return;
 		}
 
-		cmdq_sec_task_submit(cmdq, task, CMD_CMDQ_TL_CANCEL_TASK,
+		ret = cmdq_sec_task_submit(cmdq, task, CMD_CMDQ_TL_CANCEL_TASK,
 			thread->idx, &cmdq->cancel,
 			((struct cmdq_sec_data *)task->pkt->sec_data)->mtee);
+
+		if (ret) {
+			cmdq_err("secure stop cancel failed:%d; retain task", ret);
+			mutex_unlock(&cmdq->exec_lock);
+			return;
+		}
 
 		thread->stop = true;
 		cmdq_msg("[OUT] %s: cl:%p cmdq:%p thrd:%p idx:%u\n",
@@ -1625,11 +1643,14 @@ static void cmdq_sec_task_exec_work(struct work_struct *work_item)
 			if (task->pkt->err_cb.cb)
 				task->pkt->err_cb.cb(cb_data);
 
+			task->pkt->done = true;
 			cb_data.data = task->pkt->cb.data;
 			if (task->pkt->cb.cb)
 				task->pkt->cb.cb(cb_data);
 
 			mutex_unlock(&cmdq->exec_lock);
+			cmdq_pkt_put(task->pkt);
+			kfree(task);
 			return;
 		}
 	}
@@ -1724,6 +1745,7 @@ task_err_callback:
 			task->thread->idx, task->thread->task_cnt,
 			task->thread->wait_cookie, task->thread->next_cookie);*/
 		spin_unlock_irqrestore(&task->thread->chan->lock, flags);
+		cmdq_pkt_put(task->pkt);
 		kfree(task);
 	}
 	mutex_unlock(&cmdq->exec_lock);
@@ -1741,6 +1763,9 @@ static int cmdq_sec_mbox_send_data(struct mbox_chan *chan, void *data)
 		container_of(thread->chan->mbox, struct cmdq_sec, mbox);
 #endif
 	struct cmdq_sec_task *task;
+
+	if (!READ_ONCE(thread->occupied) || !thread->task_exec_wq)
+		return -ESHUTDOWN;
 
 	if (!sec_data) {
 		cmdq_err("pkt:%p sec_data not ready from thrd-idx:%u",
@@ -1760,6 +1785,7 @@ static int cmdq_sec_mbox_send_data(struct mbox_chan *chan, void *data)
 #endif
 
 	task->pkt = pkt;
+	cmdq_pkt_get(pkt);
 	task->thread = thread;
 	task->scenario = sec_data->scenario;
 	task->engineFlag = sec_data->enginesNeedDAPC |
@@ -1837,17 +1863,68 @@ static int cmdq_sec_mbox_startup(struct mbox_chan *chan)
 		cmdq_log("len:%d over name size:%lu", len, sizeof(name));
 
 	thread->task_exec_wq = create_singlethread_workqueue(name);
+	if (!thread->task_exec_wq)
+		return -ENOMEM;
+	thread->stop = false;
 	thread->occupied = true;
 	return 0;
 }
 
 static void cmdq_sec_mbox_shutdown(struct mbox_chan *chan)
 {
-	struct cmdq_sec_thread *thread =
-		(struct cmdq_sec_thread *)chan->con_priv;
+	struct cmdq_sec_thread *thread = chan->con_priv;
+	struct cmdq_sec *cmdq = container_of(chan->mbox, struct cmdq_sec, mbox);
+	struct cmdq_sec_task *task;
+	struct workqueue_struct *exec_wq;
+	unsigned long flags;
+	int ret = 0;
 
+	spin_lock_irqsave(&chan->lock, flags);
 	thread->occupied = false;
+	exec_wq = thread->task_exec_wq;
+	spin_unlock_irqrestore(&chan->lock, flags);
+	if (!exec_wq)
+		return;
+
+	timer_shutdown_sync(&thread->timeout);
+	cancel_work_sync(&thread->timeout_work);
+	flush_workqueue(exec_wq);
+	mutex_lock(&cmdq->exec_lock);
+	task = list_first_entry_or_null(&thread->task_list,
+		struct cmdq_sec_task, list_entry);
+	if (task) {
+		memset(&cmdq->cancel, 0, sizeof(cmdq->cancel));
+		ret = cmdq_sec_task_submit(cmdq, task, CMD_CMDQ_TL_CANCEL_TASK,
+			thread->idx, &cmdq->cancel,
+			((struct cmdq_sec_data *)task->pkt->sec_data)->mtee);
+	}
+	if (!ret) {
+		spin_lock_irqsave(&chan->lock, flags);
+		while (!list_empty(&thread->task_list)) {
+			task = list_first_entry(&thread->task_list,
+				struct cmdq_sec_task, list_entry);
+			cmdq_sec_task_done(task, -ECONNABORTED);
+		}
+		thread->wait_cookie = 0;
+		thread->next_cookie = 0;
+		thread->task_cnt = 0;
+		thread->stop = false;
+		if (cmdq->shared_mem && cmdq->shared_mem->va)
+			__raw_writel(0, cmdq->shared_mem->va + CMDQ_SEC_SHARED_THR_CNT_OFFSET +
+				thread->idx * sizeof(s32));
+		spin_unlock_irqrestore(&chan->lock, flags);
+	} else {
+		/* Keep task and packet references until trusted execution confirms completion. */
+		cmdq_err("secure shutdown cancel failed:%d thread:%u; retain task", ret, thread->idx);
+	}
+	mutex_unlock(&cmdq->exec_lock);
+	destroy_workqueue(exec_wq);
+	thread->task_exec_wq = NULL;
+	/* Notification work is initialized lazily when the first loop starts. */
+	if (READ_ONCE(cmdq->notify_run))
+		queue_work(cmdq->notify_wq, &cmdq->irq_notify_work);
 }
+
 #ifndef CMDQ_SKIP_BY_CMDQ_BUILT
 #if IS_ENABLED(CONFIG_MMPROFILE)
 void cmdq_sec_mmp_wait(struct mbox_chan *chan, void *pkt)
@@ -1975,19 +2052,36 @@ static void cmdq_sec_reserved_mem_lookup(struct cmdq_sec_shared_mem *shared_mem)
 	}
 }
 
-static void cmdq_sec_config_dma_mask(struct device *dev)
+static int cmdq_sec_config_dma_mask(struct device *dev)
 {
-	u32 dma_mask_bit = 0;
-	s32 ret;
+	u32 bits = 32;
 
-	ret = of_property_read_u32(dev->of_node, "dma-mask-bit",
-		&dma_mask_bit);
-	/* if not assign from dts, give default 32bit for legacy chip */
-	if (ret != 0 || !dma_mask_bit)
-		dma_mask_bit = 32;
-	ret = dma_set_coherent_mask(dev, DMA_BIT_MASK(dma_mask_bit));
-	cmdq_msg("mbox set dma mask bit:%u result:%d\n",
-		dma_mask_bit, ret);
+	of_property_read_u32(dev->of_node, "dma-mask-bit", &bits);
+	if (!bits)
+		bits = 32;
+	if (bits > 64)
+		return -EINVAL;
+	return dma_set_coherent_mask(dev, DMA_BIT_MASK(bits));
+}
+
+static void cmdq_sec_release_runtime_pm(void *data)
+{
+	struct cmdq_sec *cmdq = data;
+
+	if (cmdq->runtime_pm_enabled) {
+		pm_runtime_disable(cmdq->mbox.dev);
+		cmdq->runtime_pm_enabled = false;
+	}
+}
+
+static void cmdq_sec_free_probe_queues(struct cmdq_sec *cmdq)
+{
+	if (cmdq->timeout_wq)
+		destroy_workqueue(cmdq->timeout_wq);
+	if (cmdq->notify_wq)
+		destroy_workqueue(cmdq->notify_wq);
+	cmdq->timeout_wq = NULL;
+	cmdq->notify_wq = NULL;
 }
 
 static int cmdq_sec_probe(struct platform_device *pdev)
@@ -1996,6 +2090,7 @@ static int cmdq_sec_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct resource *res;
 	s32 i, err;
+	int genpd_num;
 	u32 hwid;
 #if defined(CMDQ_SECURE_MTEE_SUPPORT)
 	struct platform_device *gz_pdev;
@@ -2003,7 +2098,6 @@ static int cmdq_sec_probe(struct platform_device *pdev)
 	struct device_link *link;
 	unsigned int dl_flags = DL_FLAG_PM_RUNTIME |
 		DL_FLAG_AUTOREMOVE_CONSUMER | DL_FLAG_AUTOREMOVE_SUPPLIER;
-	int genpd_num = 0;
 #endif /* defined(CMDQ_SECURE_MTEE_SUPPORT) */
 	bool kvm_enabled = is_protected_kvm_enabled();
 
@@ -2024,12 +2118,14 @@ static int cmdq_sec_probe(struct platform_device *pdev)
 		}
 
 		gz_pdev = of_find_device_by_node(gz_node);
+		of_node_put(gz_node);
 		if (!gz_pdev) {
 			cmdq_err("failed to find gz node");
-			goto cmdq_sec_probe_mtee_end;
+			return -EPROBE_DEFER;
 		}
 
 		link = device_link_add(dev, &gz_pdev->dev, dl_flags);
+		put_device(&gz_pdev->dev);
 		if (!link) {
 			cmdq_err("failed to create device link with trusty");
 			return -EINVAL;
@@ -2039,25 +2135,29 @@ static int cmdq_sec_probe(struct platform_device *pdev)
 			return -EPROBE_DEFER;
 		}
 		cmdq_msg("Link consumer %s to supplier %s gz_node:%p flags:%#x",
-			dev_name(dev), dev_name(&gz_pdev->dev), gz_node, dl_flags);
+			dev_name(dev), dev_name(link->supplier), gz_node, dl_flags);
 	}
 cmdq_sec_probe_mtee_end:
 #endif /* defined(CMDQ_SECURE_MTEE_SUPPORT) */
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!res)
+		return -EINVAL;
 	cmdq->base_pa = res->start;
 	cmdq->base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
-	if (IS_ERR(cmdq->base)) {
+	if (IS_ERR_OR_NULL(cmdq->base)) {
 		cmdq_err("base devm_ioremap failed:%ld", PTR_ERR(cmdq->base));
-		return PTR_ERR(cmdq->base);
+		return IS_ERR(cmdq->base) ? PTR_ERR(cmdq->base) : -ENOMEM;
 	}
 
-	cmdq_sec_config_dma_mask(dev);
+	err = cmdq_sec_config_dma_mask(dev);
+	if (err)
+		return err;
 
 	cmdq->clock = devm_clk_get(&pdev->dev, "gce");
 	if (IS_ERR(cmdq->clock)) {
 		cmdq_err("gce devm_clk_get failed:%ld", PTR_ERR(cmdq->clock));
-		cmdq->clock = NULL;
+		return PTR_ERR(cmdq->clock);
 	}
 
 	mutex_init(&cmdq->mbox_mutex);
@@ -2085,22 +2185,32 @@ cmdq_sec_probe_mtee_end:
 		cmdq->mbox.chans[i].con_priv = &cmdq->thread[i];
 	}
 
+	INIT_WORK(&cmdq->irq_notify_work, cmdq_sec_irq_notify_work);
 	cmdq->notify_wq = create_singlethread_workqueue("cmdq_sec_notify_wq");
+	if (!cmdq->notify_wq)
+		return -ENOMEM;
 	cmdq->timeout_wq = create_singlethread_workqueue("cmdq_sec_timeout_wq");
-	err = mbox_controller_register(&cmdq->mbox);
-	if (err) {
-		cmdq_err("mbox_controller_register failed:%d", err);
-		return err;
+	if (!cmdq->timeout_wq) {
+		err = -ENOMEM;
+		goto err_queues;
 	}
 
-	cmdq->shared_mem = devm_kzalloc(&pdev->dev,
-		sizeof(*cmdq->shared_mem), GFP_KERNEL);
-	if (!cmdq->shared_mem)
-		return -ENOMEM;
-	cmdq->shared_mem->va = dma_alloc_coherent(&pdev->dev, PAGE_SIZE,
-		&cmdq->shared_mem->pa, GFP_KERNEL);
+	cmdq->shared_mem = devm_kzalloc(dev, sizeof(*cmdq->shared_mem), GFP_KERNEL);
+	if (!cmdq->shared_mem) {
+		err = -ENOMEM;
+		goto err_queues;
+	}
 	cmdq->shared_mem->size = PAGE_SIZE;
+	/* Reserved memory replaces the allocation, so look it up first. */
 	cmdq_sec_reserved_mem_lookup(cmdq->shared_mem);
+	if (!cmdq->shared_mem->va) {
+		cmdq->shared_mem->va = dmam_alloc_coherent(dev, PAGE_SIZE,
+			&cmdq->shared_mem->pa, GFP_KERNEL);
+		if (!cmdq->shared_mem->va) {
+			err = -ENOMEM;
+			goto err_queues;
+		}
+	}
 
 	platform_set_drvdata(pdev, cmdq);
 
@@ -2114,15 +2224,17 @@ cmdq_sec_probe_mtee_end:
 		of_property_read_u32(dev->of_node,
 			"mminfra-all-on-pwr-idx", &cmdq->mminfra_all_on_pwr_idx);
 		cmdq_msg("%s pwr_control_by_mminfra enable", __func__);
-	} else
+	} else if (genpd_num < 0) {
+		err = genpd_num;
+		goto err_queues;
+	} else {
 		pm_runtime_enable(dev);
+		cmdq->runtime_pm_enabled = true;
+	}
+	err = devm_add_action_or_reset(dev, cmdq_sec_release_runtime_pm, cmdq);
+	if (err)
+		goto err_queues;
 
-	if (of_property_read_u32(dev->of_node, "gce-hwid", &hwid))
-		hwid = g_cmdq_cnt;
-	g_cmdq[hwid] = cmdq;
-	cmdq->hwid = (u8)hwid;
-	g_cmdq_cnt++;
-	cmdq_util_track_ctrl(cmdq, cmdq->base_pa, true, (u8)hwid);
 
 	cmdq->gce_mminfra = cmdq_get_hw_flags(NULL, GCE_MMINFRA);
 	cmdq->gce_shift_bit = (int)cmdq_get_hw_flags(NULL, GCE_SHIFT_BIT);
@@ -2130,7 +2242,6 @@ cmdq_sec_probe_mtee_end:
 	cmdq->spr3_timer = (bool)cmdq_get_hw_flags(NULL, SPR3_TIMER);
 	cmdq->poll_sleep_bit32 = (bool)cmdq_get_hw_flags(NULL, POLL_SLEEP_BIT32);
 
-	cmdq_mmp_init(cmdq);
 
 	cmdq_msg("cmdq:%p(%u) va:%p pa:%pa",
 		cmdq, cmdq->hwid, cmdq->base, &cmdq->base_pa);
@@ -2139,9 +2250,40 @@ cmdq_sec_probe_mtee_end:
 	cmdq_sec_helper_set_fp(&sec_helper_fp);
 #endif
 
+	/* Publish only a fully usable mailbox; failed registration rolls back. */
+	mutex_lock(&cmdq_sec_controller_lock);
+	if (of_property_read_u32(dev->of_node, "gce-hwid", &hwid))
+		hwid = g_cmdq_cnt;
+	if (hwid >= ARRAY_SIZE(g_cmdq)) {
+		err = -EINVAL;
+		goto err_unlock;
+	}
+	if (g_cmdq[hwid]) {
+		err = -EBUSY;
+		goto err_unlock;
+	}
+	cmdq->hwid = (u8)hwid;
+	cmdq_mmp_init(cmdq);
+	g_cmdq[hwid] = cmdq;
+	cmdq_util_track_ctrl(cmdq, cmdq->base_pa, true, (u8)hwid);
+	err = mbox_controller_register(&cmdq->mbox);
+	if (err) {
+		g_cmdq[hwid] = NULL;
+		cmdq_util_track_ctrl(NULL, cmdq->base_pa, true, (u8)hwid);
+		goto err_unlock;
+	}
+	g_cmdq_cnt++;
+	mutex_unlock(&cmdq_sec_controller_lock);
 	cmdq_sec_trigger_late_init();
-
 	return 0;
+
+err_unlock:
+	mutex_unlock(&cmdq_sec_controller_lock);
+err_queues:
+	cmdq_sec_release_runtime_pm(cmdq);
+	cmdq_sec_free_probe_queues(cmdq);
+	platform_set_drvdata(pdev, NULL);
+	return err;
 }
 
 static void cmdq_sec_remove(struct platform_device *pdev)
@@ -2156,6 +2298,8 @@ static struct platform_driver cmdq_sec_drv = {
 	.remove = cmdq_sec_remove,
 	.driver = {
 		.name = CMDQ_SEC_DRV_NAME,
+		/* Secure sessions and controller pointers remain valid until shutdown. */
+		.suppress_bind_attrs = true,
 		.pm = &cmdq_sec_pm_ops,
 		.of_match_table = cmdq_sec_of_ids,
 	},

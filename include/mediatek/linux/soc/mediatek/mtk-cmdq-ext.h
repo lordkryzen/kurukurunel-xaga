@@ -453,6 +453,9 @@ s32 cmdq_pkt_add_cmd_buffer(struct cmdq_pkt *pkt);
  * @client:	the CMDQ mailbox client
  */
 void cmdq_mbox_destroy(struct cmdq_client *client);
+int cmdq_pkt_set_client(struct cmdq_pkt *pkt, struct cmdq_client *client);
+void cmdq_pkt_get(struct cmdq_pkt *pkt);
+void cmdq_pkt_put(struct cmdq_pkt *pkt);
 
 /**
  * cmdq_pkt_create() - create a CMDQ packet

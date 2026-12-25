@@ -335,11 +335,11 @@ int slbc_request(struct slbc_data *d)
 		ret = slbc_request_buffer(d);
 
 		sid = slbc_get_sid_by_uid((enum slbc_uid)d->uid);
-		if (sid != SID_NOT_FOUND)
+		if (!ret && sid != SID_NOT_FOUND)
 			d->slot_used = p_config[sid].res_slot;
 
-		if (!d->paddr)
-			ret = -1;
+		if (!ret && !d->paddr)
+			ret = -EIO;
 	} else if ((d->type) == TP_CACHE)
 		ret = slbc_request_cache(d);
 	else if ((d->type) == TP_ACP)
@@ -463,7 +463,8 @@ int slbc_release(struct slbc_data *d)
 
 	if ((d->type) == TP_BUFFER) {
 		ret = slbc_release_buffer(d);
-		d->size = 0;
+		if (!ret)
+			d->size = 0;
 	} else if ((d->type) == TP_CACHE)
 		ret = slbc_release_cache(d);
 	else if ((d->type) == TP_ACP)
@@ -755,6 +756,9 @@ static int dbg_slbc_proc_show(struct seq_file *m, void *v)
 		seq_printf(m, "stat req count:%lld min:%lld avg:%lld max:%lld\n",
 				req_val_count, req_val_min,
 				req_val_total / req_val_count, req_val_max);
+	}
+
+	if (rel_val_count) {
 		seq_printf(m, "stat rel count:%lld min:%lld avg:%lld max:%lld\n",
 				rel_val_count, rel_val_min,
 				rel_val_total / rel_val_count, rel_val_max);
@@ -771,8 +775,8 @@ static ssize_t dbg_slbc_proc_write(struct file *file,
 	int ret = 0;
 	char *buf = (char *) __get_free_page(GFP_USER);
 	char cmd[64];
-	unsigned long val_1;
-	unsigned long val_2;
+	unsigned long val_1 = 0;
+	unsigned long val_2 = 0;
 
 	if (!buf)
 		return -ENOMEM;
@@ -792,6 +796,12 @@ static ssize_t dbg_slbc_proc_write(struct file *file,
 	ret = sscanf(buf, "%63s %lx %lx", cmd, &val_1, &val_2);
 	if (ret < 1) {
 		ret = -EPERM;
+		goto out;
+	}
+
+	/* Only the SRAM dump is valid without a numeric argument. */
+	if (strcmp(cmd, "sram") && ret < 2) {
+		ret = -EINVAL;
 		goto out;
 	}
 
@@ -873,6 +883,7 @@ static ssize_t dbg_slbc_proc_write(struct file *file,
 		print_hex_dump(KERN_INFO, "SLBC: ", DUMP_PREFIX_OFFSET,
 				16, 4, slbc->sram_vaddr, slbc->regsize, 1);
 	} else {
+		ret = -EINVAL;
 		pr_info("#@# %s(%d) wrong cmd %s val %ld\n",
 				__func__, __LINE__, cmd, val_1);
 	}
@@ -1094,6 +1105,7 @@ static struct platform_driver slbc_pdrv = {
 	.resume = slbc_resume,
 	.driver = {
 		.name = "slbc",
+		.suppress_bind_attrs = true,
 		.owner = THIS_MODULE,
 		.of_match_table = of_match_ptr(slbc_of_match),
 	},

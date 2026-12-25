@@ -5,6 +5,7 @@
 #include <linux/module.h>
 #include <linux/proc_fs.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/tracepoint.h>
@@ -72,6 +73,20 @@ static void mtk_pidmap_update(struct task_struct *task, const char *task_comm)
 	/* Crash diagnostics may see a mixed row; each byte remains in bounds. */
 	for (i = 0; i < PIDMAP_ENTRY_SIZE; i++)
 		WRITE_ONCE(name[i], entry[i]);
+}
+
+static void mtk_pidmap_seed_tasks(void)
+{
+	struct task_struct *group, *task;
+
+	/* Exclude PID reuse while filling rows for tasks predating this module. */
+	read_lock(&tasklist_lock);
+	for_each_process_thread(group, task) {
+		task_lock(task);
+		mtk_pidmap_update(task, task->comm);
+		task_unlock(task);
+	}
+	read_unlock(&tasklist_lock);
 }
 
 static void probe_task_rename(void *data, struct task_struct *task,
@@ -338,6 +353,8 @@ static int __init mtk_pidmap_init(void)
 	if (ret)
 		return ret;
 
+	mtk_pidmap_seed_tasks();
+
 	ret = mtk_pidmap_proc_init();
 	if (ret) {
 		mtk_pidmap_deinit();
@@ -358,10 +375,6 @@ static void __exit mtk_pidmap_exit(void)
 	mtk_pidmap_max_pid = 0;
 }
 
-/*
- * TODO: The timing of loadable module is too late to have full
- * list of kernel threads. Need to find out solution.
- */
 early_initcall(mtk_pidmap_init);
 module_exit(mtk_pidmap_exit);
 

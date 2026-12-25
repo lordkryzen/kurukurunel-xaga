@@ -331,6 +331,7 @@ struct cmdq {
 	bool	hw_trace_built_in;
 	bool	hw_trace_vm;
 	bool	pwr_control_by_mminfra;
+	bool	runtime_pm_enabled;
 	u32 	mminfra_all_on_pwr_idx;
 };
 
@@ -351,6 +352,7 @@ struct gce_plat {
 #endif
 
 static struct cmdq *g_cmdq[4];
+static DEFINE_MUTEX(cmdq_controller_lock);
 u8 gce_hw_cnt;
 EXPORT_SYMBOL(gce_hw_cnt);
 
@@ -1331,6 +1333,12 @@ static void cmdq_thread_err_debug(struct mbox_chan *chan)
 		cmdq_chan_dump_dbg(chan);
 }
 
+static void cmdq_task_free(struct cmdq_task *task)
+{
+	cmdq_pkt_put(task->pkt);
+	kfree(task);
+}
+
 static void cmdq_task_callback(struct cmdq_pkt *pkt, s32 err)
 {
 	struct cmdq_cb_data cmdq_cb_data;
@@ -1514,6 +1522,7 @@ static void cmdq_task_exec(struct cmdq_pkt *pkt, struct cmdq_thread *thread)
 	task->pa_base = dma_handle;
 	task->thread = thread;
 	task->pkt = pkt;
+	cmdq_pkt_get(pkt);
 	task->exec_time = sched_clock();
 
 	if (unlikely(atomic_read(&cmdq->usage) <= 0))
@@ -2305,7 +2314,7 @@ static void cmdq_irq_handler_work(struct work_struct *work_item)
 
 		spin_unlock_irqrestore(
 			&cmdq->irq_removes_lock, flags);
-		kfree(task);
+		cmdq_task_free(task);
 		spin_lock_irqsave(
 			&cmdq->irq_removes_lock, flags);
 	}
@@ -2494,7 +2503,7 @@ static void cmdq_thread_handle_timeout_work(struct work_struct *work_item)
 		cmdq_msg("ending not curr in timeout pkt:0x%p curr_pa:%pa",
 			task->pkt, &pa_curr);
 		cmdq_task_exec_done(task, 0);
-		kfree(task);
+		cmdq_task_free(task);
 	}
 
 #ifndef CMDQ_SKIP_BY_CMDQ_BUILT
@@ -2524,7 +2533,7 @@ static void cmdq_thread_handle_timeout_work(struct work_struct *work_item)
 		if (timeout_task == task) {
 			cmdq_task_hw_trace_check(task);
 			cmdq_task_exec_done(task, -ETIMEDOUT);
-			kfree(task);
+			cmdq_task_free(task);
 		} else {
 			cmdq_err("task list changed");
 		}
@@ -2546,11 +2555,12 @@ static void cmdq_thread_handle_timeout_work(struct work_struct *work_item)
 	}
 
 unlock_free_done:
+	thread->thread_timeout = false;
 	spin_unlock_irqrestore(&thread->chan->lock, flags);
 
 	list_for_each_entry_safe(task, tmp, &removes, list_entry) {
 		list_del(&task->list_entry);
-		kfree(task);
+		cmdq_task_free(task);
 	}
 	cmdq_mtcmos_by_fast(cmdq, false);
 }
@@ -3048,7 +3058,7 @@ void cmdq_mbox_thread_remove_task(struct mbox_chan *chan,
 		}
 
 		cmdq_task_exec_done(task, curr_task ? -ECONNABORTED : 0);
-		kfree(task);
+		cmdq_task_free(task);
 		break;
 	}
 
@@ -3084,7 +3094,7 @@ void cmdq_mbox_thread_remove_task(struct mbox_chan *chan,
 
 	list_for_each_entry_safe(task, tmp, &removes, list_entry) {
 		list_del(&task->list_entry);
-		kfree(task);
+		cmdq_task_free(task);
 	}
 }
 EXPORT_SYMBOL(cmdq_mbox_thread_remove_task);
@@ -3129,9 +3139,7 @@ static void cmdq_mbox_thread_stop(struct cmdq_thread *thread)
 	spin_lock_irqsave(&thread->chan->lock, flags);
 	if (list_empty(&thread->task_busy_list)) {
 		cmdq_log("stop empty thread:%u", thread->idx);
-		spin_unlock_irqrestore(&thread->chan->lock, flags);
-		cmdq_mtcmos_by_fast(cmdq, false);
-		return;
+		goto unlock_free_done;
 	}
 
 	WARN_ON(cmdq_thread_suspend(cmdq, thread) < 0);
@@ -3145,9 +3153,7 @@ static void cmdq_mbox_thread_stop(struct cmdq_thread *thread)
 	if (list_empty(&thread->task_busy_list)) {
 		cmdq_err("thread:%u empty after irq handle in disable thread",
 			thread->idx);
-		spin_unlock_irqrestore(&thread->chan->lock, flags);
-		cmdq_mtcmos_by_fast(cmdq, false);
-		return;
+		goto unlock_free_done;
 	}
 
 	/* find timeout task */
@@ -3171,18 +3177,19 @@ static void cmdq_mbox_thread_stop(struct cmdq_thread *thread)
 
 		cmdq_task_hw_trace_check(task);
 		cmdq_task_exec_done(task, -ECONNABORTED);
-		kfree(task);
+		cmdq_task_free(task);
 	}
 
 	if (list_empty(&thread->task_busy_list))
 		cmdq_thread_disable(cmdq, thread);
 
+unlock_free_done:
 	spin_unlock_irqrestore(&thread->chan->lock, flags);
 	cmdq_mtcmos_by_fast(cmdq, false);
 
 	list_for_each_entry_safe(task, tmp, &removes, list_entry) {
 		list_del(&task->list_entry);
-		kfree(task);
+		cmdq_task_free(task);
 	}
 }
 
@@ -3371,25 +3378,26 @@ static void cmdq_config_dma_mask(struct device *dev)
 		dma_mask_bit, ret);
 }
 
-static void cmdq_config_default_token(struct device *dev, struct cmdq *cmdq)
+static int cmdq_config_default_token(struct device *dev, struct cmdq *cmdq)
 {
-	int count, ret;
+	int count, ret, i;
 
 	count = of_property_count_u16_elems(dev->of_node, "default-tokens");
-	if (count <= 0) {
-		cmdq_err("no default tokens:%d", count);
-		return;
-	}
+	if (count <= 0)
+		return 0;
 
-	cmdq->token_cnt = count;
-	cmdq->tokens = devm_kcalloc(dev, count, sizeof(*cmdq->tokens),
-		GFP_KERNEL);
+	cmdq->tokens = devm_kcalloc(dev, count, sizeof(*cmdq->tokens), GFP_KERNEL);
+	if (!cmdq->tokens)
+		return -ENOMEM;
 	ret = of_property_read_u16_array(dev->of_node,
 		"default-tokens", cmdq->tokens, count);
-	if (ret < 0) {
-		cmdq_err("of_property_read_u16_array fail err:%d", ret);
-		cmdq->token_cnt = 0;
-	}
+	if (ret)
+		return ret;
+	for (i = 0; i < count; i++)
+		if (cmdq->tokens[i] > CMDQ_EVENT_MAX)
+			return -EINVAL;
+	cmdq->token_cnt = count;
+	return 0;
 }
 
 static void cmdq_config_init_buf(struct device *dev, struct cmdq *cmdq)
@@ -3408,7 +3416,7 @@ static void cmdq_config_init_buf(struct device *dev, struct cmdq *cmdq)
 	}
 
 	va = (u32 *)cmdq->init_cmds_base;
-	for (i = 0; i < CMDQ_EVENT_MAX; i++) {
+	for (i = 0; i <= CMDQ_EVENT_MAX; i++) {
 		va[i * 2] = 0x80000000;
 		va[i * 2 + 1] = 0x20000000 | i;
 	}
@@ -3449,6 +3457,27 @@ int cmdq_iommu_fault_callback(int port, dma_addr_t mva, void *cb_data)
 	}
 
 	return 0;
+}
+
+static void cmdq_release_smi_link(void *data)
+{
+	device_link_del(data);
+}
+
+static void cmdq_release_power_domains(void *data)
+{
+	struct cmdq *cmdq = data;
+
+	if (cmdq->runtime_pm_enabled)
+		pm_runtime_disable(cmdq->mbox.dev);
+	if (!IS_ERR_OR_NULL(cmdq->pd_mminfra_ao))
+		dev_pm_domain_detach(cmdq->pd_mminfra_ao, true);
+	if (!IS_ERR_OR_NULL(cmdq->pd_mminfra_1) &&
+	    cmdq->pd_mminfra_1 != cmdq->mbox.dev)
+		dev_pm_domain_detach(cmdq->pd_mminfra_1, true);
+	cmdq->runtime_pm_enabled = false;
+	cmdq->pd_mminfra_ao = NULL;
+	cmdq->pd_mminfra_1 = NULL;
 }
 
 static s32 cmdq_genpd_init(struct device *dev, struct cmdq *cmdq)
@@ -3496,6 +3525,7 @@ static s32 cmdq_genpd_init(struct device *dev, struct cmdq *cmdq)
 	}
 
 	pm_runtime_enable(dev);
+	cmdq->runtime_pm_enabled = true;
 
 	return 0;
 }
@@ -3563,6 +3593,43 @@ static struct cmdq_client *cmdq_create_internal_client(struct device *dev, int i
 	return client;
 }
 
+static void cmdq_free_workqueues(struct cmdq *cmdq)
+{
+	if (cmdq->timeout_wq)
+		destroy_workqueue(cmdq->timeout_wq);
+	if (cmdq->irq_bottom_wq)
+		destroy_workqueue(cmdq->irq_bottom_wq);
+	if (cmdq->buf_dump_wq)
+		destroy_workqueue(cmdq->buf_dump_wq);
+	cmdq->timeout_wq = NULL;
+	cmdq->irq_bottom_wq = NULL;
+	cmdq->buf_dump_wq = NULL;
+}
+
+static int cmdq_alloc_workqueues(struct cmdq *cmdq)
+{
+	cmdq->buf_dump_wq = alloc_ordered_workqueue(
+		"%s", WQ_MEM_RECLAIM | WQ_HIGHPRI, "cmdq_buf_dump");
+	if (!cmdq->buf_dump_wq)
+		return -ENOMEM;
+
+	cmdq->timeout_wq = create_singlethread_workqueue("cmdq_timeout_handler");
+	if (!cmdq->timeout_wq)
+		goto err_free;
+
+	cmdq->irq_bottom_wq = alloc_ordered_workqueue(
+		"%s", WQ_UNBOUND, "cmdq_irq_handler_thread");
+	if (!cmdq->irq_bottom_wq)
+		goto err_free;
+
+	INIT_WORK(&cmdq->irq_work, cmdq_irq_handler_work);
+	return 0;
+
+err_free:
+	cmdq_free_workqueues(cmdq);
+	return -ENOMEM;
+}
+
 static int cmdq_probe(struct platform_device *pdev)
 {
 	struct device_node *node;
@@ -3574,6 +3641,7 @@ static int cmdq_probe(struct platform_device *pdev)
 	int err, i, smi_cnt, num_values = 0;
 	struct gce_plat *plat_data;
 	u32 hwid;
+	u8 previous_hw_cnt;
 #ifndef CMDQ_SKIP_BY_CMDQ_BUILT
 	struct of_phandle_args args;
 #if !IS_ENABLED(CONFIG_VIRTIO_CMDQ)
@@ -3607,7 +3675,12 @@ static int cmdq_probe(struct platform_device *pdev)
 
 	if (of_property_read_u32(dev->of_node, "gce-hwid", &hwid))
 		hwid = gce_hw_cnt;
-	g_cmdq[hwid] = cmdq;
+	if (hwid >= ARRAY_SIZE(g_cmdq)) {
+		dev_err(dev, "invalid GCE hardware ID: %u\n", hwid);
+		return -EINVAL;
+	}
+	if (g_cmdq[hwid])
+		return -EBUSY;
 	cmdq->hwid = (u8)hwid;
 
 	of_property_read_u32(dev->of_node, "cmdq-dump-buf-size", &cmdq_dump_buf_size);
@@ -3622,12 +3695,6 @@ static int cmdq_probe(struct platform_device *pdev)
 		error_irq_bug_on,
 		cmdq_proc_debug_off,
 		cmdq_print_debug);
-	if (gce_hw_cnt == 0) {
-		cmdq_proc_create();
-		if (cmdq_print_debug)
-			cmdq_util_reserved_memory_lookup(dev);
-	}
-	gce_hw_cnt++;
 
 	/* cmdq irq */
 	cmdq->irq[mtk_cmdq] = of_irq_get_byname(dev->of_node, "mtk_cmdq");
@@ -3643,13 +3710,6 @@ static int cmdq_probe(struct platform_device *pdev)
 	irq_mon_aee_callback_register(cmdq->irq[mtk_cmdq], cmdq_burst_irq_callback);
 #endif
 #endif
-	err = devm_request_irq(dev, cmdq->irq[mtk_cmdq], cmdq_irq_handler, IRQF_SHARED,
-			       "mtk_cmdq", cmdq);
-	if (err < 0) {
-		cmdq_err("%d irq num:%d failed to register ISR (%d)",
-			mtk_cmdq, cmdq->irq[mtk_cmdq], err);
-		return err;
-	}
 
 	INIT_LIST_HEAD(&cmdq->irq_removes);
 	spin_lock_init(&cmdq->irq_removes_lock);
@@ -3693,9 +3753,10 @@ static int cmdq_probe(struct platform_device *pdev)
 	cmdq_mmp_init();
 
 	cmdq_config_prefetch(dev->of_node, cmdq);
-	cmdq_config_default_token(dev, cmdq);
+	err = cmdq_config_default_token(dev, cmdq);
+	if (err)
+		return err;
 	cmdq_config_dma_mask(dev);
-	cmdq_config_init_buf(mtk_smmu_get_shared_device(dev), cmdq);
 
 	cmdq->clock = devm_clk_get(dev, "gce");
 	if (IS_ERR(cmdq->clock)) {
@@ -3714,18 +3775,19 @@ static int cmdq_probe(struct platform_device *pdev)
 	for (i = 0; i < smi_cnt; i++) {
 		node = of_parse_phandle(dev->of_node, "mediatek,smi", i);
 		if (!node)
-			cmdq_msg("failed to get mediatek,smi");
-
+			return -EINVAL;
 		smi = of_find_device_by_node(node);
+		of_node_put(node);
 		if (!smi)
-			cmdq_msg("failed to find smi node");
-		else {
-			link = device_link_add(dev, &smi->dev,
-				DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
-			cmdq_msg("%s [CMDQ] device link to %s\n", __func__, dev_name(&smi->dev));
-			if (!link)
-				cmdq_msg("failed to create device link with smi");
-		}
+			return -EPROBE_DEFER;
+		link = device_link_add(dev, &smi->dev,
+			DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
+		put_device(&smi->dev);
+		if (!link)
+			return -ENOMEM;
+		err = devm_add_action_or_reset(dev, cmdq_release_smi_link, link);
+		if (err)
+			return err;
 	}
 
 	if (of_property_read_bool(dev->of_node, "poll-sleep-bit32"))
@@ -3755,7 +3817,12 @@ static int cmdq_probe(struct platform_device *pdev)
 
 	cmdq->mbox.dev = dev;
 	cmdq->share_dev = mtk_smmu_get_shared_device(dev);
-	cmdq_genpd_init(dev, cmdq);
+	err = devm_add_action_or_reset(dev, cmdq_release_power_domains, cmdq);
+	if (err)
+		return err;
+	err = cmdq_genpd_init(dev, cmdq);
+	if (err)
+		return err;
 	cmdq->mbox.chans = devm_kcalloc(dev, CMDQ_THR_MAX_COUNT,
 					sizeof(*cmdq->mbox.chans), GFP_KERNEL);
 	if (!cmdq->mbox.chans)
@@ -3787,24 +3854,6 @@ static int cmdq_probe(struct platform_device *pdev)
 			cmdq->thread[i].mmp_exec = true;
 	}
 
-	err = mbox_controller_register(&cmdq->mbox);
-	if (err < 0) {
-		cmdq_err("failed to register mailbox:%d", err);
-		return err;
-	}
-	dev_notice(dev, "register mailbox successfully\n");
-
-	cmdq->buf_dump_wq = alloc_ordered_workqueue(
-			"%s", WQ_MEM_RECLAIM | WQ_HIGHPRI,
-			"cmdq_buf_dump");
-
-	cmdq->timeout_wq = create_singlethread_workqueue(
-		"cmdq_timeout_handler");
-
-	cmdq->irq_bottom_wq = alloc_ordered_workqueue(
-			"%s", WQ_UNBOUND, "cmdq_irq_handler_thread");
-	INIT_WORK(&cmdq->irq_work, cmdq_irq_handler_work);
-
 	platform_set_drvdata(pdev, cmdq);
 
 	spin_lock_init(&cmdq->lock);
@@ -3813,74 +3862,31 @@ static int cmdq_probe(struct platform_device *pdev)
 	if (of_property_read_bool(dev->of_node, "hw-trace-built-in")) {
 		cmdq->hw_trace_built_in = true;
 		num_values = of_property_count_u32_elems(dev->of_node, "hw-trace-disable");
+		if (num_values > (int)ARRAY_SIZE(cmdq->hw_trace_disable))
+			return -EINVAL;
 		if (num_values > 0) {
-			of_property_read_u32_array(dev->of_node, "hw-trace-disable",
+			err = of_property_read_u32_array(dev->of_node, "hw-trace-disable",
 				cmdq->hw_trace_disable, num_values);
+			if (err)
+				return err;
 			for (i = 0; i < CMDQ_THR_MAX_COUNT; i++) {
 				if (!cmdq->hw_trace_disable[i])
 					break;
+				if (cmdq->hw_trace_disable[i] >= CMDQ_THR_MAX_COUNT)
+					return -EINVAL;
 				cmdq->hw_trace_disable_thread |= BIT(cmdq->hw_trace_disable[i]);
 			}
-			for (i = 0; i < num_values; i += 4) {
-				cmdq_msg("hw trace disable thrd:%u %u %u %u",
-					cmdq->hw_trace_disable[i],
-					cmdq->hw_trace_disable[i+1],
-					cmdq->hw_trace_disable[i+2],
-					cmdq->hw_trace_disable[i+3]);
+			for (i = 0; i < num_values; i++) {
+				if (cmdq->hw_trace_disable[i] >= CMDQ_THR_MAX_COUNT)
+					return -EINVAL;
+				cmdq_msg("hw trace disable thrd:%u",
+					cmdq->hw_trace_disable[i]);
 			}
 		}
 	}
 
 	if(of_property_read_bool(dev->of_node, "hw-trace-vm"))
 		cmdq->hw_trace_vm = true;
-
-	if (cmdq->gce_vm && cmdq->hw_trace_vm) {
-		cmdq->irq[mtk_cmdq_vm6] = of_irq_get_byname(dev->of_node, "mtk_cmdq_vm6");
-		if (cmdq->irq[mtk_cmdq_vm6] <= 0) {
-			cmdq->irq[mtk_cmdq_vm6] = platform_get_irq(pdev, 1);
-			if (cmdq->irq[mtk_cmdq_vm6] <= 0) {
-				cmdq_err("%d failed to get irq:%d",
-					mtk_cmdq_vm6, cmdq->irq[mtk_cmdq_vm6]);
-				return -EINVAL;
-			}
-		}
-		err = devm_request_irq(dev, cmdq->irq[mtk_cmdq_vm6], cmdq_vm_irq_handler, IRQF_SHARED,
-					"mtk_cmdq_vm6", cmdq);
-		if (err < 0) {
-			cmdq_err("%d irq num:%d failed to register ISR (%d)",
-				mtk_cmdq_vm6, cmdq->irq[mtk_cmdq_vm6], err);
-			return err;
-		}
-	}
-
-#if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
-	cmdq_util_controller->track_ctrl(cmdq, cmdq->base_pa, false, hwid);
-#endif
-	cmdq->prebuilt_clt = cmdq_create_internal_client(dev, 0);
-	/* Older boards expose only the prebuilt client, without a trace mailbox. */
-	if (!(cmdq->gce_vm && cmdq->hw_trace_built_in))
-		cmdq->hw_trace_clt = cmdq_create_internal_client(dev, 1);
-	if (cmdq->prebuilt_clt && cmdq->gce_vm && cmdq->hw_trace_built_in) {
-		struct cmdq_thread *thread = (struct cmdq_thread *)cmdq->prebuilt_clt->chan->con_priv;
-
-		cmdq->hw_trace_clt = cmdq->prebuilt_clt;
-		if (cmdq->hw_trace_vm) {
-			cmdq->thread[thread->idx].base += GCE_VM6_OFFSET;
-			cmdq->thread[thread->idx].gce_pa += GCE_VM6_OFFSET;
-		}
-		cmdq_msg("%s hw_trace thrd:%d base_va:0x%lx 0x%lx", __func__, thread->idx,
-			(unsigned long)cmdq->thread[thread->idx].base,
-			(unsigned long)cmdq->thread[thread->idx].gce_pa);
-	}
-	if (cmdq->gce_vm && cmdq->hw_trace_built_in)
-		of_property_read_u32(dev->of_node, "cmdq-dump-hw-trace", &cmdq_hw_trace);
-#if IS_ENABLED(CONFIG_MTK_CMDQ_DEBUG)
-	else
-		of_property_read_u32(dev->of_node, "cmdq-dump-hw-trace", &cmdq_hw_trace);
-	of_property_read_u32(dev->of_node, "tf-high-addr", &cmdq->tf_high_addr);
-	cmdq_msg("%s hwid:%d hw_trace_built_in:%d cmdq_hw_trace_dump:%d tf_high_addr:%x",
-		__func__, cmdq->hwid, cmdq->hw_trace_built_in, cmdq_hw_trace, cmdq->tf_high_addr);
-#endif
 
 #ifndef CMDQ_SKIP_BY_CMDQ_BUILT
 #if !IS_ENABLED(CONFIG_VIRTIO_CMDQ)
@@ -3918,7 +3924,7 @@ static int cmdq_probe(struct platform_device *pdev)
 		cmdq->error_irq_sw_req = true;
 		if (!of_property_read_u32(dev->of_node, "dram-pwr-base", &dram_pwr_pa)) {
 			cmdq_msg("dram_pwr_base:%#x", dram_pwr_pa);
-			cmdq->dram_pwr_base = ioremap(dram_pwr_pa, 0x1000);
+			cmdq->dram_pwr_base = devm_ioremap(dev, dram_pwr_pa, 0x1000);
 		}
 	}
 
@@ -3926,14 +3932,120 @@ static int cmdq_probe(struct platform_device *pdev)
 		cmdq->gce_ddr_sel_wla = true;
 		if (!of_property_read_u32(dev->of_node, "mminfra-ao-base", &mminfra_ao_pa)) {
 			cmdq_msg("mminfra-ao-base:%#x", mminfra_ao_pa);
-			cmdq->mminfra_ao_base = ioremap(mminfra_ao_pa, 0x1000);
+			cmdq->mminfra_ao_base = devm_ioremap(dev, mminfra_ao_pa, 0x1000);
 		}
 	}
 
 	if (of_property_read_bool(dev->of_node, "gce-wla-vote"))
 		cmdq->gce_wla_vote = true;
 
+	if (cmdq->gce_vm && cmdq->hw_trace_vm) {
+		cmdq->irq[mtk_cmdq_vm6] = of_irq_get_byname(dev->of_node, "mtk_cmdq_vm6");
+		if (cmdq->irq[mtk_cmdq_vm6] <= 0) {
+			cmdq->irq[mtk_cmdq_vm6] = platform_get_irq(pdev, 1);
+			if (cmdq->irq[mtk_cmdq_vm6] <= 0) {
+				cmdq_err("%d failed to get irq:%d",
+					mtk_cmdq_vm6, cmdq->irq[mtk_cmdq_vm6]);
+				return -EINVAL;
+			}
+		}
+	}
+
+	err = cmdq_alloc_workqueues(cmdq);
+	if (err)
+		return err;
+	cmdq_config_init_buf(mtk_smmu_get_shared_device(dev), cmdq);
+	if (!cmdq->init_cmds_base) {
+		err = -ENOMEM;
+		goto err_free_queues;
+	}
+	err = devm_request_irq(dev, cmdq->irq[mtk_cmdq], cmdq_irq_handler, IRQF_SHARED,
+			       "mtk_cmdq", cmdq);
+	if (err < 0) {
+		cmdq_err("%d irq num:%d failed to register ISR (%d)",
+			mtk_cmdq, cmdq->irq[mtk_cmdq], err);
+		goto err_free_buffer;
+	}
+	if (cmdq->gce_vm && cmdq->hw_trace_vm) {
+		err = devm_request_irq(dev, cmdq->irq[mtk_cmdq_vm6], cmdq_vm_irq_handler, IRQF_SHARED,
+					"mtk_cmdq_vm6", cmdq);
+		if (err < 0) {
+			cmdq_err("%d irq num:%d failed to register ISR (%d)",
+				mtk_cmdq_vm6, cmdq->irq[mtk_cmdq_vm6], err);
+			goto err_free_irq;
+		}
+	}
+
+	mutex_lock(&cmdq_controller_lock);
+	if (g_cmdq[hwid]) {
+		mutex_unlock(&cmdq_controller_lock);
+		err = -EBUSY;
+		goto err_free_vm_irq;
+	}
+	previous_hw_cnt = gce_hw_cnt;
+	g_cmdq[hwid] = cmdq;
+	gce_hw_cnt = max_t(u8, gce_hw_cnt, hwid + 1);
+#if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
+	cmdq_util_controller->track_ctrl(cmdq, cmdq->base_pa, false, hwid);
+#endif
+	err = mbox_controller_register(&cmdq->mbox);
+	if (err < 0) {
+		cmdq_err("failed to register mailbox:%d", err);
+		g_cmdq[hwid] = NULL;
+		gce_hw_cnt = previous_hw_cnt;
+#if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
+		cmdq_util_controller->track_ctrl(NULL, cmdq->base_pa, false, hwid);
+#endif
+		mutex_unlock(&cmdq_controller_lock);
+		goto err_free_vm_irq;
+	}
+	dev_notice(dev, "register mailbox successfully\n");
+	if (previous_hw_cnt == 0) {
+		cmdq_proc_create();
+		if (cmdq_print_debug)
+			cmdq_util_reserved_memory_lookup(dev);
+	}
+	mutex_unlock(&cmdq_controller_lock);
+	cmdq->prebuilt_clt = cmdq_create_internal_client(dev, 0);
+	/* Older boards expose only the prebuilt client, without a trace mailbox. */
+	if (!(cmdq->gce_vm && cmdq->hw_trace_built_in))
+		cmdq->hw_trace_clt = cmdq_create_internal_client(dev, 1);
+	if (cmdq->prebuilt_clt && cmdq->gce_vm && cmdq->hw_trace_built_in) {
+		struct cmdq_thread *thread = (struct cmdq_thread *)cmdq->prebuilt_clt->chan->con_priv;
+
+		cmdq->hw_trace_clt = cmdq->prebuilt_clt;
+		if (cmdq->hw_trace_vm) {
+			cmdq->thread[thread->idx].base += GCE_VM6_OFFSET;
+			cmdq->thread[thread->idx].gce_pa += GCE_VM6_OFFSET;
+		}
+		cmdq_msg("%s hw_trace thrd:%d base_va:0x%lx 0x%lx", __func__, thread->idx,
+			(unsigned long)cmdq->thread[thread->idx].base,
+			(unsigned long)cmdq->thread[thread->idx].gce_pa);
+	}
+	if (cmdq->gce_vm && cmdq->hw_trace_built_in)
+		of_property_read_u32(dev->of_node, "cmdq-dump-hw-trace", &cmdq_hw_trace);
+#if IS_ENABLED(CONFIG_MTK_CMDQ_DEBUG)
+	else
+		of_property_read_u32(dev->of_node, "cmdq-dump-hw-trace", &cmdq_hw_trace);
+	of_property_read_u32(dev->of_node, "tf-high-addr", &cmdq->tf_high_addr);
+	cmdq_msg("%s hwid:%d hw_trace_built_in:%d cmdq_hw_trace_dump:%d tf_high_addr:%x",
+		__func__, cmdq->hwid, cmdq->hw_trace_built_in, cmdq_hw_trace, cmdq->tf_high_addr);
+#endif
+
 	return 0;
+
+err_free_vm_irq:
+	if (cmdq->gce_vm && cmdq->hw_trace_vm)
+		devm_free_irq(dev, cmdq->irq[mtk_cmdq_vm6], cmdq);
+err_free_irq:
+	devm_free_irq(dev, cmdq->irq[mtk_cmdq], cmdq);
+err_free_buffer:
+	dma_free_coherent(mtk_smmu_get_shared_device(dev), CMDQ_INIT_BUF_SIZE,
+		cmdq->init_cmds_base, cmdq->init_cmds);
+	cmdq->init_cmds_base = NULL;
+err_free_queues:
+	cmdq_free_workqueues(cmdq);
+	return err;
 }
 
 static const struct dev_pm_ops cmdq_pm_ops = {
@@ -3992,6 +4104,8 @@ static struct platform_driver cmdq_drv = {
 	.shutdown = cmdq_shutdown,
 	.driver = {
 		.name = CMDQ_DRIVER_NAME,
+		/* Shared controller pointers have boot lifetime; hot unbind is unsupported. */
+		.suppress_bind_attrs = true,
 		.pm = &cmdq_pm_ops,
 		.of_match_table = cmdq_of_ids,
 	}

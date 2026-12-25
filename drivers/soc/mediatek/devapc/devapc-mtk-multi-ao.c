@@ -85,6 +85,28 @@ static void query_devapc_subsys_status(int devapc_type)
 	mtk_devapc_ctx->subsys_enabled[devapc_type] = res.a0;
 }
 
+/* MT6895 firmware uses SMC 0x531 for MMUP status, not a subsystem query. */
+static void init_devapc_subsys_status(struct device_node *node)
+{
+	struct arm_smccc_res res;
+	int type;
+
+	if (!of_device_is_compatible(node, "mediatek,mt6895-devapc")) {
+		for (type = 0; type < DEVAPC_TYPE_MAX; type++)
+			query_devapc_subsys_status(type);
+		return;
+	}
+
+	arm_smccc_smc(MTK_SIP_KERNEL_DAPC_SUBSYS_GET,
+		0, 0, 0, 0, 0, 0, 0, &res);
+	for (type = 0; type < DEVAPC_TYPE_MAX; type++)
+		mtk_devapc_ctx->subsys_enabled[type] =
+			type < DEVAPC_TYPE_MMUP ||
+			(type == DEVAPC_TYPE_MMUP && res.a0 == 1);
+	pr_info(PFX "MT6895 MMUP-status firmware interface, MMUP:%lu\n",
+		res.a0);
+}
+
 static bool is_devapc_subsys_enabled(int devapc_type)
 {
 	if (devapc_type >= DEVAPC_TYPE_MAX) {
@@ -104,6 +126,9 @@ static bool is_devapc_subsys_power_on(int devapc_type)
 		return false;
 	}
 
+	if (!is_devapc_subsys_enabled(devapc_type))
+		return false;
+
 	if (devapc_type != DEVAPC_TYPE_ADSP &&
 		devapc_type != DEVAPC_TYPE_MMINFRA &&
 		devapc_type != DEVAPC_TYPE_MMUP &&
@@ -118,13 +143,6 @@ static bool is_devapc_subsys_power_on(int devapc_type)
 			if (is_devapc_subsys_enabled(devapc_type) && powercb->query_power)
 				ret = powercb->query_power();
 			return ret;
-		}
-	}
-
-	if (is_devapc_subsys_enabled(devapc_type)) {
-		if (devapc_type == DEVAPC_TYPE_MMINFRA) {
-			// mminfra powercb hasn't registered, force dump!
-			return true;
 		}
 	}
 
@@ -866,8 +884,11 @@ static void start_devapc(void)
 	device_info = mtk_devapc_ctx->soc->device_info;
 
 	for (slave_type = 0; slave_type < slave_type_num; slave_type++) {
-		if (!is_devapc_subsys_enabled(ndevices[slave_type].devapc_type))
+		if (!is_devapc_subsys_power_on(ndevices[slave_type].devapc_type)) {
+			set_devapc_subsys_power_off(ndevices[slave_type].devapc_type);
+			pr_info(PFX "skip inactive startup domain:%d\n", slave_type);
 			continue;
+		}
 
 		pd_apc_con_reg = mtk_devapc_pd_get(slave_type, APC_CON, 0);
 		pd_vio_shift_sta_reg = mtk_devapc_pd_get(
@@ -877,6 +898,7 @@ static void start_devapc(void)
 			     pd_vio_shift_sta_reg == NULL ||
 			     device_info == NULL)) {
 			pr_err(PFX "%s:%d NULL pointer\n", __func__, __LINE__);
+			set_devapc_subsys_power_off(ndevices[slave_type].devapc_type);
 			return;
 		}
 
@@ -922,6 +944,7 @@ static void start_devapc(void)
 
 			mask_module_irq(slave_type, vio_idx, false);
 		}
+		set_devapc_subsys_power_off(ndevices[slave_type].devapc_type);
 	}
 
 	/* register subsys test cb */
@@ -1076,13 +1099,15 @@ static void devapc_dump_info(bool booting)
 	for (slave_type = 0; slave_type < slave_type_num; slave_type++) {
 		devapc_type = ndevices[slave_type].devapc_type;
 
-		if (booting) {
-			if (!is_devapc_subsys_enabled(devapc_type))
-				continue;
-		} else {
-			if (!is_devapc_subsys_power_on(devapc_type))
-				continue;
+		if (!is_devapc_subsys_power_on(devapc_type)) {
+			set_devapc_subsys_power_off(devapc_type);
+			if (booting)
+				pr_info(PFX "skip inactive boot domain:%d\n", slave_type);
+			continue;
 		}
+
+		vio_type = DEVAPC_VIO_ABNORMAL;
+		vio_idx = index = -1;
 
 		if (!check_type2_vio_status(slave_type, &vio_idx, &index)) {
 			if (!mtk_devapc_dump_vio_dbg(slave_type, &vio_idx, &index))
@@ -1091,8 +1116,7 @@ static void devapc_dump_info(bool booting)
 
 		if (vio_type == DEVAPC_VIO_NO_VIO_FOUND) {
 			pr_info(PFX "no violation for slave:0x%x\n", slave_type);
-			if (false == booting)
-				set_devapc_subsys_power_off(ndevices[slave_type].devapc_type);
+			set_devapc_subsys_power_off(ndevices[slave_type].devapc_type);
 			continue;
 		}
 
@@ -1143,8 +1167,7 @@ static void devapc_dump_info(bool booting)
 				vio_info->vio_addr, vio_type);
 		mask_module_irq(slave_type, vio_idx, false);
 
-		if (!booting)
-			set_devapc_subsys_power_off(ndevices[slave_type].devapc_type);
+		set_devapc_subsys_power_off(ndevices[slave_type].devapc_type);
 	}
 }
 
@@ -1210,11 +1233,18 @@ static irqreturn_t devapc_violation_irq(int irq_number, void *dev_id)
 		if (!is_matched_slave_type(slave_type))
 			continue;
 
-		if (!is_devapc_subsys_power_on(devapc_type))
+		if (!is_devapc_subsys_power_on(devapc_type)) {
+			set_devapc_subsys_power_off(devapc_type);
 			continue;
+		}
 
-		if (check_exception_vio_status(devapc_type, slave_type))
+		if (check_exception_vio_status(devapc_type, slave_type)) {
+			set_devapc_subsys_power_off(devapc_type);
 			goto out;
+		}
+
+		vio_type = DEVAPC_VIO_ABNORMAL;
+		vio_idx = index = -1;
 
 		if (!check_type2_vio_status(slave_type, &vio_idx, &index)) {
 			vio_type = DEVAPC_VIO_ABNORMAL;
@@ -1888,8 +1918,8 @@ int mtk_devapc_probe(struct platform_device *pdev,
 	if (mtk_devapc_ctx->soc->irq_type_num)
 		irq_type_num = mtk_devapc_ctx->soc->irq_type_num;
 
+	init_devapc_subsys_status(node);
 	for (devapc_type = 0; devapc_type < DEVAPC_TYPE_MAX; devapc_type++) {
-		query_devapc_subsys_status(devapc_type);
 		pr_info(PFX "subsys_enabled[%d]:%lu\n", devapc_type,
 			mtk_devapc_ctx->subsys_enabled[devapc_type]);
 	}

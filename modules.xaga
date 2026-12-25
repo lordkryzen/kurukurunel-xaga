@@ -51,6 +51,8 @@ connfem.ko
 conninfra.ko
 connscp.ko
 device-apc-common.ko
+device-apc-mt6895.ko
+devapc-adsp.ko
 double_click.ko
 drm_display_helper.ko
 drm_dma_helper.ko
@@ -131,6 +133,7 @@ mtk-afe-external.ko
 mtk-btcvsd.ko
 mtk-cmdq-drv-ext.ko
 mtk-composite.ko
+mtk-cqdma-mtk.ko
 mtk-dvfsrc-helper.ko
 mtk-dvfsrc-regulator.ko
 mtk-dvfsrc.ko
@@ -314,3 +317,11 @@ mi_thermal_interface.ko
 mtk-ssc.ko
 emi-slb.ko
 mtk-vmm-spm.ko
+mtk-dvfsrc-devfreq.ko
+mtk-socinfo.ko
+pidmap.ko
+mtk-teeperf.ko
+clk-chk-mt6895.ko
+clk-dbg-mt6895.ko
+pd-chk-mt6895.ko
+sec.ko

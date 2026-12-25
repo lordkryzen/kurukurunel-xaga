@@ -204,6 +204,7 @@ int nfc_misc_register(struct nfc_dev *nfc_dev,
 		      char *devname, char *classname);
 void nfc_misc_unregister(struct nfc_dev *nfc_dev, int count);
 int configure_gpio(unsigned int gpio, int flag);
+void nfc_presence_power(bool on);
 void gpio_set_ven(struct nfc_dev *nfc_dev, int value);
 void gpio_free_all(struct nfc_dev *nfc_dev);
 int validate_nfc_state_nci(struct nfc_dev *nfc_dev);

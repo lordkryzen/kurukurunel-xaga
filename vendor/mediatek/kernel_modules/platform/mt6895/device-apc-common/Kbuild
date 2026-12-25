@@ -8,8 +8,10 @@ CFLAGS_devapc-mtk-multi-ao.o += -I$(XAGA_ROOT)/drivers/soc/mediatek/devapc -iquo
 CFLAGS_devapc-mt6895.o += -I$(XAGA_ROOT)/drivers/soc/mediatek/devapc -iquote$(XAGA_ROOT)/drivers/soc/mediatek/devapc -I$(srctree)/include/mediatek -I$(srctree)/include/mediatek/uapi -I$(XAGA_ROOT)/drivers/misc/mediatek/aee/aed -I$(XAGA_ROOT)/drivers/misc/mediatek/aee/mrdump  -DDBG_ENABLE=1
 
 # Device module selection.
-obj-m := device-apc-common.o
+obj-m := device-apc-common.o device-apc-mt6895.o devapc-adsp.o
 
 # Per-object platform compilation context.
 CFLAGS_devapc-mt6895.o += -DDBG_ENABLE=1
 CFLAGS_devapc-mtk-multi-ao.o += -DDBG_ENABLE=1
+
+CFLAGS_devapc-adsp.o += -I$(srctree)/include/mediatek

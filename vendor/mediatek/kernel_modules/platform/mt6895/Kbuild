@@ -19,3 +19,7 @@ obj-m += vcp-modern/ mtk-vcodec-modern/
 else
 obj-m += vcp-native-bridge/ vcp-native/ mtk-vcodec-enc-v2/ mtk-vcodec-common/
 endif
+
+obj-m += native-diagnostics/
+
+obj-m += masp/

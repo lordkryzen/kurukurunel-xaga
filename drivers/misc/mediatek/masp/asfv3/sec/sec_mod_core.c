@@ -39,74 +39,50 @@ void sec_core_exit(void)
  **************************************************************************/
 long sec_core_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	int err = 0;
-	int ret = 0;
 	unsigned int rid[4] = {0};
+	int value;
+	const void *result;
+	size_t size;
 
-	/* ---------------------------------- */
-	/* IOCTL                              */
-	/* ---------------------------------- */
-
-	if (_IOC_TYPE(cmd) != SEC_IOC_MAGIC)
+	/* Validate the full command before running a handler. */
+	switch (cmd) {
+	case SEC_GET_RANDOM_ID:
+		size = sizeof(rid);
+		break;
+	case SEC_BOOT_INIT:
+	case SEC_USBDL_IS_ENABLED:
+	case SEC_BOOT_IS_ENABLED:
+		size = sizeof(value);
+		break;
+	default:
 		return -ENOTTY;
-	if (_IOC_NR(cmd) > SEC_IOC_MAXNR)
-		return -ENOTTY;
-	if (_IOC_DIR(cmd) & _IOC_READ)
-		err = !access_ok((void __user *)arg,
-							_IOC_SIZE(cmd));
-	if (_IOC_DIR(cmd) & _IOC_WRITE)
-		err = !access_ok((void __user *)arg,
-							_IOC_SIZE(cmd));
-	if (err)
+	}
+	if (!access_ok((void __user *)arg, size))
 		return -EFAULT;
 
 	switch (cmd) {
-
-	/* ---------------------------------- */
-	/* get random id                      */
-	/* ---------------------------------- */
 	case SEC_GET_RANDOM_ID:
-		pr_debug("[%s] CMD - SEC_GET_RANDOM_ID\n", MOD);
-		sec_get_random_id(&rid[0]);
-		ret =
-			osal_copy_to_user((void __user *)arg, (void *)&rid[0],
-					  sizeof(unsigned int) * 4);
+		sec_get_random_id(rid);
+		result = rid;
 		break;
-
-	/* ---------------------------------- */
-	/* init boot info                     */
-	/* ---------------------------------- */
 	case SEC_BOOT_INIT:
-		pr_debug("[%s] CMD - SEC_BOOT_INIT\n", MOD);
-		ret = masp_boot_init();
-		ret = osal_copy_to_user((void __user *)arg,
-					(void *)&ret,
-					sizeof(int));
+		value = masp_boot_init();
+		result = &value;
 		break;
-
-	/* ---------------------------------- */
-	/* check if secure usbdl is enbaled   */
-	/* ---------------------------------- */
 	case SEC_USBDL_IS_ENABLED:
-		pr_debug("[%s] CMD - SEC_USBDL_IS_ENABLED\n", MOD);
-		ret = sec_usbdl_enabled();
-		ret = osal_copy_to_user((void __user *)arg,
-					(void *)&ret,
-					sizeof(int));
+		value = sec_usbdl_enabled();
+		result = &value;
 		break;
-
-	/* ---------------------------------- */
-	/* check if secure boot is enbaled    */
-	/* ---------------------------------- */
 	case SEC_BOOT_IS_ENABLED:
-		pr_debug("[%s] CMD - SEC_BOOT_IS_ENABLED\n", MOD);
-		ret = sec_boot_enabled();
-		ret = osal_copy_to_user((void __user *)arg,
-					(void *)&ret,
-					sizeof(int));
+		value = sec_boot_enabled();
+		result = &value;
 		break;
-
+	default:
+		return -ENOTTY;
 	}
 
+	/* Scalar status stays in the legacy output buffer, not the return code. */
+	if (osal_copy_to_user((void __user *)arg, (void *)result, size))
+		return -EFAULT;
 	return 0;
 }

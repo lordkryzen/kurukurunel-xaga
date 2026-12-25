@@ -39,28 +39,29 @@ static void dvfsrc_set_freq_level(struct dvfsrc_devfreq *dvfsrc,
 
 static unsigned long dvfsrc_get_cur_freq(struct dvfsrc_devfreq *dvfsrc)
 {
-	u32 val;
+	int val;
+	int ret;
 
-	mtk_dvfsrc_query_info(dvfsrc->ctrl_dev,
+	ret = mtk_dvfsrc_query_info(dvfsrc->ctrl_dev,
 		MTK_DVFSRC_CMD_DRAM_LEVEL_QUERY, &val);
 
-	if (val > MAX_FREQ_COUNT - 1)
+	if (ret || val < 0 || val >= dvfsrc->freq_count)
 		return 0;
 
 	return dvfsrc->freq_table[val];
 }
 
-static u32 dvfsrc_find_freq_level(struct dvfsrc_devfreq *dvfsrc,
+static int dvfsrc_find_freq_level(struct dvfsrc_devfreq *dvfsrc,
 				  unsigned long rate)
 {
 	u32 index;
 
-	for (index = 0; index < dvfsrc->freq_count - 1; index++) {
-		if (dvfsrc->freq_table[index] >= rate)
-			break;
+	for (index = 0; index < dvfsrc->freq_count; index++) {
+		if (dvfsrc->freq_table[index] == rate)
+			return index;
 	}
 
-	return index;
+	return -ENOENT;
 }
 
 static int dvfsrc_devfreq_target(struct device *dev, unsigned long *freq,
@@ -69,7 +70,7 @@ static int dvfsrc_devfreq_target(struct device *dev, unsigned long *freq,
 	struct dvfsrc_devfreq *dvfsrc = dev_get_drvdata(dev);
 	struct dev_pm_opp *new_opp;
 	unsigned long new_freq;
-	u32 level;
+	int level;
 	int ret = 0;
 
 	new_opp = devfreq_recommended_opp(dev, freq, flags);
@@ -85,6 +86,8 @@ static int dvfsrc_devfreq_target(struct device *dev, unsigned long *freq,
 		return 0;
 
 	level = dvfsrc_find_freq_level(dvfsrc, new_freq);
+	if (level < 0)
+		return level;
 	dvfsrc_set_freq_level(dvfsrc, level);
 
 	dvfsrc->rate = dvfsrc_get_cur_freq(dvfsrc);
@@ -125,15 +128,15 @@ static int dvfsrc_init_freq_info(struct device *dev)
 	if (res.a0)
 		return -ENODEV;
 
-	dvfsrc->freq_count = res.a1;
-	if (dvfsrc->freq_count <= 0 || dvfsrc->freq_count > MAX_FREQ_COUNT)
+	if (!res.a1 || res.a1 > MAX_FREQ_COUNT)
 		return -EINVAL;
+	dvfsrc->freq_count = res.a1;
 
 	for (index = 0; index < dvfsrc->freq_count; ++index) {
 		arm_smccc_smc(MTK_SIP_VCOREFS_CONTROL,
 				DVFSRC_DDR_DVFS_GET_FREQ_INFO,
 				index, 0, 0, 0, 0, 0, &res);
-		if ((res.a0) || (long)res.a1 <= 0)
+		if (res.a0 || !res.a1 || res.a1 > ULONG_MAX / 1000)
 			return -EINVAL;
 		/* return freq as khz*/
 		rate = res.a1 * 1000;
@@ -192,7 +195,7 @@ static void dvfsrc_devfreq_remove(struct platform_device *pdev)
 {
 	struct dvfsrc_devfreq *dvfsrc = platform_get_drvdata(pdev);
 
-	devfreq_remove_device(dvfsrc->devfreq);
+	devm_devfreq_remove_device(&pdev->dev, dvfsrc->devfreq);
 	dev_pm_opp_remove_all_dynamic(&pdev->dev);
 }
 
