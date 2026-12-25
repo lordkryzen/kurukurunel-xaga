@@ -173,8 +173,9 @@ mtk-swpm-perf-arm-pmu.ko
 mtk-swpm.ko
 mtk-uart-apdma.ko
 mtk-vcodec-common.ko
-mtk-vcodec-dec-v2.ko
-mtk-vcodec-enc-v2.ko
+mtk-vcodec-dec.ko
+mtk-vcodec-enc.ko
+mtk-vcodec-trace.ko
 mtk_aie.ko
 mtk_battery_manager.ko
 mtk_battery_oc_throttling.ko
@@ -286,8 +287,7 @@ trusted_mem.ko
 ufs-mediatek-dbg.ko
 ufs-mediatek-mod.ko
 usb_dp_selector.ko
-vcp_native.ko
-vcp_native_bridge.ko
+vcp.ko
 vcp_status.ko
 vdec-fmt.ko
 widevine_driver.ko
