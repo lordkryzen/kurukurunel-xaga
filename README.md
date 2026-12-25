@@ -16,17 +16,10 @@ The kernel and vendor-compatible module filenames are staged in `out/dist/`.
 Output is written to `out/`; set `OUT_DIR` to use another directory.
 `./build.sh kernel`, `./build.sh modules`, and `./build.sh dtbs` build each component separately.
 
-The default VCP profile uses xaga firmware. For Aristotle Android 16 VCP firmware,
-build the matching host and codec drivers with:
+This tree uses Aristotle Android 16 VCP firmware and its matching host and codec
+drivers. Native xaga VCP support is maintained in the separate legacy repository.
 
-```sh
-XAGA_VCP_FIRMWARE=aristotle OUT_DIR=out-aristotle JOBS=8 ./build.sh
-```
-
-Keep that firmware, the module set and the vendor startup configuration together.
-The Aristotle profile replaces the native VCP bridge and codec modules; it does
-not flash firmware. Its MT6895 encoder interface has one global QP range rather
-than separate I/P/B ranges.
+The MT6895 encoder interface has one global QP range rather than separate I/P/B ranges.
 
 Licenses and copyright notices are retained in their respective source trees.
 
@@ -35,20 +28,27 @@ The XGF estimator uses the pinned MiCode LLVM bitcode object included under its
 adapter. Upstream attribution, revision and checksum accompany that input.
 
 > [!CAUTION]
-> **This kernel is designed to be used with my custom vendor image, not the stock vendor.**
+> **This kernel is designed to be used with the unofficial SDK36 vendor image built for Xiaomi Xaga, not the stock vendor.**
 >
-> The vendor image has been heavily modified, particularly around the display and graphics stack. This includes changes to AIDL Composer and Allocator, PQ, DisplayFeature, and other components designed to work together with this kernel.
+> The SDK36 vendor is built specifically for Xaga, with its platform components and kernel interfaces designed to work together with this kernel.
 >
 > Using this kernel with the stock vendor or another vendor image is likely to cause problems, ranging from broken graphics or a blank display to bootloops. Other vendor configurations are not supported.
+>
+> **TinySys compatibility**
+>
+> This kernel is designed around the selected TinySys implementation. Using an incompatible TinySys generation or firmware implementation may result in non-functional hardware components or instability. Make sure the selected implementation matches the corresponding vendor and firmware configuration.
+>
+> **Legacy firmware**
+>
+> Superseded vendor and firmware implementations will be published separately in a dedicated legacy repository.
 
-## Firmware from Aristotle
+## Firmware from Aristotle A16
 
 - `gpueb.img`
 - `sspm.img`
 - `vcp.img`
-
-Superseded firmware implementations will be published separately in a dedicated legacy repository.
+- `apusys.img`
 
 ## Known bugs
 
-- **Fuel gauge:** The reported battery percentage can become inaccurate after the phone has been idle for a long time. For example, leaving the phone at 100% overnight (around 12 hours) can result in it reporting roughly 85%, even though actual battery drain appears to be closer to 3%. Connecting the phone to a PC over USB 2.0 seems to make the gauge recalculate its estimate, causing the reported capacity to jump to around 97% within 1–2 minutes. This appears to be a reporting issue rather than actual battery drain. For now, don't rely too heavily on the reported percentage after extended idle periods.
+- **None Currently Known**
