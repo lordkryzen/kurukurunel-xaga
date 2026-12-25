@@ -21,6 +21,7 @@
 #include "mtk_imgsys-cmdq.h"
 #include "mtk_imgsys-cmdq-ext.h"
 #include "mtk_imgsys-cmdq-plat.h"
+#include "mtk_imgsys-token-abi.h"
 #include "mtk_imgsys-trace.h"
 #include "mtk-interconnect.h"
 #if IMGSYS_SECURE_ENABLE
@@ -61,7 +62,13 @@ static u32 is_stream_off;
 #if IMGSYS_SECURE_ENABLE
 static u32 is_sec_task_create;
 #endif
-static struct imgsys_event_history event_hist[IMGSYS_CMDQ_SYNC_POOL_NUM];
+static struct imgsys_event_history event_hist[IMGSYS_MAX_SYNC_TOKENS];
+static struct imgsys_event_table imgsys_event[IMGSYS_CMDQ_EVENT_MAX + 1 +
+						IMGSYS_MODERN_EXTRA_TOKENS];
+static bool imgsys_event_valid[ARRAY_SIZE(imgsys_event)];
+static unsigned int imgsys_event_limit = IMGSYS_CMDQ_EVENT_MAX;
+static unsigned int imgsys_sync_end = IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_END;
+static unsigned int imgsys_camsys_start = IMGSYS_CMDQ_SYNC_TOKEN_CAMSYS_POOL_1;
 
 void imgsys_cmdq_init(struct mtk_imgsys_dev *imgsys_dev, const int nr_imgsys_dev)
 {
@@ -97,9 +104,17 @@ void imgsys_cmdq_init(struct mtk_imgsys_dev *imgsys_dev, const int nr_imgsys_dev
 				__func__, idx, imgsys_sec_clt[idx-IMGSYS_ENG_MAX]);
 		}
 		#endif
-		/* parse hardware event */
-		for (idx = 0; idx < IMGSYS_CMDQ_EVENT_MAX; idx++) {
-			of_property_read_u16(dev->of_node,
+		/* Select the daemon numbering without changing the native table. */
+		imgsys_event_limit = IMGSYS_CMDQ_EVENT_MAX +
+			imgsys_token_extra(mtk_imgsys_uses_modern_metadata());
+		imgsys_sync_end = IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_END +
+			imgsys_token_extra(mtk_imgsys_uses_modern_metadata());
+		imgsys_camsys_start = IMGSYS_CMDQ_SYNC_TOKEN_CAMSYS_POOL_1 +
+			imgsys_token_extra(mtk_imgsys_uses_modern_metadata());
+		imgsys_token_table_build(imgsys_event, imgsys_event_legacy,
+					mtk_imgsys_uses_modern_metadata());
+		for (idx = 0; idx < imgsys_event_limit; idx++) {
+			imgsys_event_valid[idx] = !of_property_read_u16(dev->of_node,
 				imgsys_event[idx].dts_name,
 				&imgsys_event[idx].event);
 			pr_info("%s: event idx %d is (%s, %d)\n", __func__,
@@ -153,11 +168,11 @@ void imgsys_cmdq_streamon(struct mtk_imgsys_dev *imgsys_dev)
 	cmdq_mbox_enable(imgsys_clt[0]->chan);
 
 	for (idx = IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_START;
-		idx <= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_END; idx++)
+		idx <= imgsys_sync_end; idx++)
 		cmdq_clear_event(imgsys_clt[0]->chan, imgsys_event[idx].event);
 
 	memset((void *)event_hist, 0x0,
-		sizeof(struct imgsys_event_history)*IMGSYS_CMDQ_SYNC_POOL_NUM);
+		sizeof(event_hist));
 #if DVFS_QOS_READY
 	mtk_imgsys_mmqos_reset(imgsys_dev);
 #endif
@@ -756,10 +771,10 @@ void imgsys_cmdq_task_cb(struct cmdq_cb_data data)
 				__func__,
 				cb_param->pkt->err_data.wfe_timeout,
 				cb_param->pkt->err_data.event, isHWhang);
-		} else if ((event >= IMGSYS_CMDQ_SW_EVENT_BEGIN) &&
-			(event <= IMGSYS_CMDQ_SW_EVENT_END) &&
-			(event - IMGSYS_CMDQ_SW_EVENT_BEGIN < ARRAY_SIZE(event_hist))) {
-			event_sft = event - IMGSYS_CMDQ_SW_EVENT_BEGIN;
+		} else if (imgsys_token_history_index(event,
+				mtk_imgsys_uses_modern_metadata()) >= 0) {
+			event_sft = imgsys_token_history_index(event,
+				mtk_imgsys_uses_modern_metadata());
 			event_diff = event_hist[event_sft].set.ts >
 						event_hist[event_sft].wait.ts ?
 						(event_hist[event_sft].set.ts -
@@ -1290,8 +1305,9 @@ int imgsys_cmdq_parser(struct swfrm_info_t *frm_info, struct cmdq_pkt *pkt,
 			return -EINVAL; /* Missing STOP: never read beyond this stream. */
 		if (cmd->opcode == IMGSYS_CMD_WAIT || cmd->opcode == IMGSYS_CMD_UPDATE ||
 		    cmd->opcode == IMGSYS_CMD_ACQUIRE) {
-			if (cmd->u.event >= IMGSYS_CMDQ_EVENT_MAX ||
-			    cmd->u.event >= ARRAY_SIZE(imgsys_event))
+			if (cmd->u.event >= imgsys_event_limit ||
+			    cmd->u.event >= ARRAY_SIZE(imgsys_event) ||
+			    (mtk_imgsys_uses_modern_metadata() && !imgsys_event_valid[cmd->u.event]))
 				return -EINVAL;
 			if (cmd->opcode != IMGSYS_CMD_ACQUIRE && cmd->u.action > 1)
 				return -EINVAL;
@@ -1336,7 +1352,7 @@ int imgsys_cmdq_parser(struct swfrm_info_t *frm_info, struct cmdq_pkt *pkt,
 			if (cmd->u.action == 1) {
 				cmdq_pkt_wfe(pkt, imgsys_event[cmd->u.event].event);
 				if ((cmd->u.event >= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_POOL_START) &&
-					(cmd->u.event <= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_END)) {
+					(cmd->u.event <= imgsys_sync_end)) {
 					event = cmd->u.event -
 						IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_POOL_START;
 					event_hist[event].st++;
@@ -1361,7 +1377,7 @@ int imgsys_cmdq_parser(struct swfrm_info_t *frm_info, struct cmdq_pkt *pkt,
 			if (cmd->u.action == 1) {
 				cmdq_pkt_set_event(pkt, imgsys_event[cmd->u.event].event);
 				if ((cmd->u.event >= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_POOL_START) &&
-					(cmd->u.event <= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_END)) {
+					(cmd->u.event <= imgsys_sync_end)) {
 					event = cmd->u.event -
 						IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_POOL_START;
 					event_hist[event].st--;
@@ -1448,7 +1464,7 @@ void imgsys_cmdq_setevent(u64 u_id)
 {
 	u32 event_id = 0L, event_val = 0L;
 
-	event_id = IMGSYS_CMDQ_SYNC_TOKEN_CAMSYS_POOL_1 + (u_id % 10);
+	event_id = imgsys_camsys_start + (u_id % 10);
 	event_val = cmdq_get_event(imgsys_clt[0]->chan, imgsys_event[event_id].event);
 
 	if (event_val == 0) {
@@ -1464,7 +1480,7 @@ void imgsys_cmdq_setevent(u64 u_id)
 void imgsys_cmdq_clearevent(int event_id)
 {
 	if ((event_id >= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_POOL_START) &&
-		(event_id <= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_END)) {
+		(event_id <= imgsys_sync_end)) {
 		cmdq_mbox_enable(imgsys_clt[0]->chan);
 		cmdq_clear_event(imgsys_clt[0]->chan, imgsys_event[event_id].event);
 		pr_debug("%s: cmdq_clear_event with (%d/%d)!\n",

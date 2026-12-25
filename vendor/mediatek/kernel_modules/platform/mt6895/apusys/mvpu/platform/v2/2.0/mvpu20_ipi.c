@@ -11,7 +11,10 @@
 #include <linux/mutex.h>
 #include <linux/rpmsg.h>
 
-#include "mvpu_ipi.h"
+#include "mvpu_driver.h"
+#include "mvpu20_request.h"
+#include "mvpu_plat.h"
+#include "mvpu20_ipi.h"
 
 /*
  * type0: Distinguish pwr_time, timeout, klog, or CX
@@ -38,80 +41,80 @@ struct mvpu_rpmsg_device {
 static struct mvpu_rpmsg_device mvpu_tx_rpm_dev;
 static struct mvpu_rpmsg_device mvpu_rx_rpm_dev;
 
-int mvpu_ipi_send(int type_0, u64 val)
+int mvpu20_ipi_send(uint32_t type, uint32_t dir, uint64_t *val)
 {
-	struct mvpu_ipi_data ipi_cmd_send;
+	struct mvpu_ipi_data ipi_data;
+	int ret = 0, rpms_ret = 0;
 
 	if (!mvpu_tx_rpm_dev.ept)
-		return 0;
-
-	ipi_cmd_send.type0  = type_0;
-	ipi_cmd_send.dir    = MVPU_IPI_WRITE;
-	ipi_cmd_send.data   = val;
-
-	mutex_lock(&mvpu_ipi_mtx);
-
-	rpmsg_send(mvpu_tx_rpm_dev.ept, &ipi_cmd_send, sizeof(ipi_cmd_send));
-
-	mutex_unlock(&mvpu_ipi_mtx);
-
-	return 0;
-}
-
-int mvpu_ipi_recv(int type_0, u64 *val)
-{
-	struct mvpu_ipi_data ipi_cmd_send;
-
-	ipi_cmd_send.type0  = type_0;
-	ipi_cmd_send.dir    = MVPU_IPI_READ;
-	ipi_cmd_send.data   = 0;
-
-	mutex_lock(&mvpu_ipi_mtx);
-
-	rpmsg_send(mvpu_tx_rpm_dev.ept, &ipi_cmd_send, sizeof(ipi_cmd_send));
-
-	if (wait_for_completion_interruptible_timeout(
-			&mvpu_tx_rpm_dev.ack,
-			msecs_to_jiffies(10)) == 0) {
-		mutex_unlock(&mvpu_ipi_mtx);
-		pr_info("%s timeout\n", __func__);
 		return -1;
+
+	ipi_data.type0 = type;
+	ipi_data.dir = dir;
+	ipi_data.data = *val;
+
+	mutex_lock(&mvpu_ipi_mtx);
+
+	/* power on */
+	rpms_ret = rpmsg_sendto(mvpu_tx_rpm_dev.ept, NULL, 1, 0);
+	if (rpms_ret && rpms_ret != -EOPNOTSUPP) {
+		pr_info("%s: rpmsg_sendto(power on) fail(%d)\n", __func__, rpms_ret);
+		ret = -1;
+		goto out;
 	}
 
-	*val  = (u64)ipi_tx_recv_buf.data;
+	rpms_ret = rpmsg_send(mvpu_tx_rpm_dev.ept, &ipi_data, sizeof(ipi_data));
+	if (rpms_ret) {
+		pr_info("%s: rpmsg_send fail(%d)\n", __func__, rpms_ret);
+		ret = rpms_ret;
 
+		rpms_ret = rpmsg_sendto(mvpu_tx_rpm_dev.ept, NULL, 0, 1);
+		if (rpms_ret && rpms_ret != -EOPNOTSUPP)
+			pr_info("%s: rpmsg_sendto(power off) fail(%d)\n", __func__, rpms_ret);
+
+		goto out;
+	}
+
+	ret = wait_for_completion_interruptible_timeout(
+			&mvpu_tx_rpm_dev.ack, msecs_to_jiffies(1000));
+
+	*val = ipi_tx_recv_buf.data;
+
+	if (ret == 0) {
+		pr_info("%s: timeout\n", __func__);
+		ret = -1;
+	} else {
+		ret = 0;
+	}
+
+out:
 	mutex_unlock(&mvpu_ipi_mtx);
-
-	return 0;
+	return ret;
 }
 
-static int mvpu_rpmsg_tx_cb(struct rpmsg_device *rpdev, void *data,
+static int mvpu20_rpmsg_tx_cb(struct rpmsg_device *rpdev, void *data,
 		int len, void *priv, u32 src)
 {
+
 	struct mvpu_ipi_data *d = (struct mvpu_ipi_data *)data;
+	int ret;
 
-	if (d->dir != MVPU_IPI_READ)
-		return 0;
+	ipi_tx_recv_buf.type0= d->type0;
+	ipi_tx_recv_buf.dir= d->dir;
+	ipi_tx_recv_buf.data= d->data;
 
-	if (d->type0 == MVPU_IPI_MICROP_MSG) {
-		pr_info("Receive uP message -> use the wrong channel!?\n");
-	} else {
-		ipi_tx_recv_buf.type0  = d->type0;
-		ipi_tx_recv_buf.dir    = d->dir;
-		ipi_tx_recv_buf.data   = d->data;
-		complete(&mvpu_tx_rpm_dev.ack);
-	}
+	/* wait_for_completion_interruptible_timeout */
+	complete(&mvpu_tx_rpm_dev.ack);
+
+	/* power off */
+	ret = rpmsg_sendto(mvpu_tx_rpm_dev.ept, NULL, 0, 1);
+	if (ret && ret != -EOPNOTSUPP)
+		pr_info("%s: rpmsg_sendto(power off) fail: %d\n", __func__, ret);
 
 	return 0;
 }
 
-static void mvpu_ipi_up_msg(u32 type, u64 val)
-{
-	if (type == MVPU_IPI_MICROP_MSG)
-		mvpu_aee_warn("MVPU", "MVPU aee");
-}
-
-static int mvpu_rpmsg_rx_cb(struct rpmsg_device *rpdev, void *data,
+static int mvpu20_rpmsg_rx_cb(struct rpmsg_device *rpdev, void *data,
 		int len, void *priv, u32 src)
 {
 	struct mvpu_ipi_data *d = (struct mvpu_ipi_data *)data;
@@ -124,7 +127,7 @@ static int mvpu_rpmsg_rx_cb(struct rpmsg_device *rpdev, void *data,
 
 		rpmsg_send(mvpu_rx_rpm_dev.ept, &ipi_rx_send_buf, sizeof(ipi_rx_send_buf));
 
-		mvpu_ipi_up_msg(d->type0, d->data);
+		mvpu_aee_exception("MVPU", "MVPU aee");
 	} else {
 		pr_info("Receive command ack -> use the wrong channel!?\n");
 	}
@@ -137,7 +140,7 @@ static int mvpu_rpmsg_tx_probe(struct rpmsg_device *rpdev)
 	struct device *dev = &rpdev->dev;
 
 	dev_info(dev, "%s: name=%s, src=%d\n",
-			__func__, rpdev->id.name, rpdev->src);
+		__func__, rpdev->id.name, rpdev->src);
 
 	mvpu_tx_rpm_dev.ept = rpdev->ept;
 	mvpu_tx_rpm_dev.rpdev = rpdev;
@@ -150,7 +153,7 @@ static int mvpu_rpmsg_rx_probe(struct rpmsg_device *rpdev)
 	struct device *dev = &rpdev->dev;
 
 	dev_info(dev, "%s: name=%s, src=%d\n",
-			__func__, rpdev->id.name, rpdev->src);
+		 __func__, rpdev->id.name, rpdev->src);
 
 	mvpu_rx_rpm_dev.ept = rpdev->ept;
 	mvpu_rx_rpm_dev.rpdev = rpdev;
@@ -173,53 +176,52 @@ static const struct of_device_id mvpu_rx_rpmsg_of_match[] = {
 	{},
 };
 
-static struct rpmsg_driver mvpu_rpmsg_tx_drv = {
+static struct rpmsg_driver mvpu20_rpmsg_tx_drv = {
 	.drv = {
 		.name = "mvpu-tx-rpmsg",
 		.owner = THIS_MODULE,
 		.of_match_table = mvpu_tx_rpmsg_of_match,
 	},
 	.probe = mvpu_rpmsg_tx_probe,
-	.callback = mvpu_rpmsg_tx_cb,
+	.callback = mvpu20_rpmsg_tx_cb,
 	.remove = mvpu_rpmsg_remove,
 };
 
-static struct rpmsg_driver mvpu_rpmsg_rx_drv = {
+static struct rpmsg_driver mvpu20_rpmsg_rx_drv = {
 	.drv = {
 		.name = "mvpu-rx-rpmsg",
 		.owner = THIS_MODULE,
 		.of_match_table = mvpu_rx_rpmsg_of_match,
 	},
 	.probe = mvpu_rpmsg_rx_probe,
-	.callback = mvpu_rpmsg_rx_cb,
+	.callback = mvpu20_rpmsg_rx_cb,
 	.remove = mvpu_rpmsg_remove,
 };
 
-int mvpu_ipi_init(void)
+int mvpu20_ipi_init(void)
 {
 	int ret;
 
-	pr_info("%s\n", __func__);
+	pr_info("%s +\n", __func__);
 
 	init_completion(&mvpu_rx_rpm_dev.ack);
 	init_completion(&mvpu_tx_rpm_dev.ack);
 	mutex_init(&mvpu_ipi_mtx);
 
-	ret = register_rpmsg_driver(&mvpu_rpmsg_rx_drv);
+	ret = register_rpmsg_driver(&mvpu20_rpmsg_rx_drv);
 	if (ret)
 		pr_info("failed to register mvpu rx rpmsg\n");
 
-	ret = register_rpmsg_driver(&mvpu_rpmsg_tx_drv);
+	ret = register_rpmsg_driver(&mvpu20_rpmsg_tx_drv);
 	if (ret)
 		pr_info("failed to register mvpu tx rpmsg\n");
 
 	return 0;
 }
 
-void mvpu_ipi_deinit(void)
+void mvpu20_ipi_deinit(void)
 {
-	unregister_rpmsg_driver(&mvpu_rpmsg_tx_drv);
-	unregister_rpmsg_driver(&mvpu_rpmsg_rx_drv);
+	unregister_rpmsg_driver(&mvpu20_rpmsg_tx_drv);
+	unregister_rpmsg_driver(&mvpu20_rpmsg_rx_drv);
 	mutex_destroy(&mvpu_ipi_mtx);
 }
-

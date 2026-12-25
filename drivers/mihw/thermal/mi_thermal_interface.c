@@ -12,6 +12,7 @@
 #include <linux/thermal.h>
 #include <linux/workqueue.h>
 #include "mi_disp_notifier.h"
+#include "mtk_charger.h"
 
 #ifndef MI_THERMAL_DEVICE_NAME
 #define MI_THERMAL_DEVICE_NAME "thermal_message"
@@ -176,7 +177,35 @@ static struct device_attribute dev_attr_##name = \
 	__ATTR(name, mode, name##_show, name##_store)
 
 THERMAL_TEXT(boost, 0644);
-THERMAL_TEXT(board_sensor_temp, 0664);
+/* Native mi_thermald publishes its calculated board temperature in mC.
+ * The charger has a distinct cached input for this same fitting temperature.
+ * Publish only accepted numeric producer values, retaining the native text ABI.
+ * The normal module dependency ensures that the charger API is available.
+ */
+static ssize_t board_sensor_temp_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	return text_show(buf, board_sensor_temp);
+}
+
+static ssize_t board_sensor_temp_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	ssize_t ret;
+	int temp_mc, publish_ret;
+
+	ret = text_store(board_sensor_temp, buf, count);
+	if (ret < 0 || kstrtoint(buf, 10, &temp_mc))
+		return ret;
+
+	publish_ret = usb_set_property(USB_PROP_BOARD_TEMP, temp_mc);
+	if (publish_ret)
+		dev_warn_ratelimited(dev, "board temperature publish failed: %d\n",
+				publish_ret);
+	return ret;
+}
+static DEVICE_ATTR(board_sensor_temp, 0664,
+		board_sensor_temp_show, board_sensor_temp_store);
 
 static ssize_t board_sensor_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
@@ -203,6 +232,8 @@ struct thermal_cpu_limit {
 	struct list_head node;
 	struct cpufreq_policy *policy;
 	struct freq_qos_request request;
+	unsigned int nr_frequencies;
+	unsigned int frequencies[];
 };
 static LIST_HEAD(cpu_limits_list);
 static DEFINE_MUTEX(cpu_limits_lock);
@@ -222,45 +253,54 @@ static void cpu_limits_destroy(void)
 static int cpu_limits_init(void)
 {
 	struct thermal_cpu_limit *limit;
+	struct cpufreq_policy *policy;
+	struct cpufreq_frequency_table *entry;
 	cpumask_t seen;
 	unsigned int cpu;
-	int ret;
+	int nr, ret;
 
 	cpumask_clear(&seen);
 	cpus_read_lock();
 	for_each_possible_cpu(cpu) {
 		if (cpumask_test_cpu(cpu, &seen))
 			continue;
-		limit = kzalloc(sizeof(*limit), GFP_KERNEL);
-		if (!limit) {
-			ret = -ENOMEM;
-			goto fail;
-		}
-		limit->policy = cpufreq_cpu_get(cpu);
-		if (!limit->policy) {
-			kfree(limit);
+		policy = cpufreq_cpu_get(cpu);
+		if (!policy) {
 			ret = -EPROBE_DEFER;
 			goto fail;
 		}
-		if (!limit->policy->freq_table) {
-			cpufreq_cpu_put(limit->policy);
-			kfree(limit);
+		down_read(&policy->rwsem);
+		nr = cpufreq_table_count_valid_entries(policy);
+		if (!nr) {
 			ret = -ENODEV;
-			goto fail;
+			goto put_policy;
 		}
-		ret = freq_qos_add_request(&limit->policy->constraints,
+		limit = kzalloc(struct_size(limit, frequencies, nr), GFP_KERNEL);
+		if (!limit) {
+			ret = -ENOMEM;
+			goto put_policy;
+		}
+		limit->policy = policy;
+		/* MT6895 hardware OPPs are fixed; the policy table is not permanent. */
+		cpufreq_for_each_valid_entry(entry, policy->freq_table)
+			limit->frequencies[limit->nr_frequencies++] = entry->frequency;
+		up_read(&policy->rwsem);
+		ret = freq_qos_add_request(&policy->constraints,
 				&limit->request, FREQ_QOS_MAX,
 				FREQ_QOS_MAX_DEFAULT_VALUE);
 		if (ret < 0) {
-			cpufreq_cpu_put(limit->policy);
+			cpufreq_cpu_put(policy);
 			kfree(limit);
 			goto fail;
 		}
-		cpumask_or(&seen, &seen, limit->policy->related_cpus);
+		cpumask_or(&seen, &seen, policy->related_cpus);
 		list_add_tail(&limit->node, &cpu_limits_list);
 	}
 	cpus_read_unlock();
 	return 0;
+put_policy:
+	up_read(&policy->rwsem);
+	cpufreq_cpu_put(policy);
 fail:
 	cpus_read_unlock();
 	cpu_limits_destroy();
@@ -277,8 +317,7 @@ static ssize_t cpu_limits_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
 	struct thermal_cpu_limit *limit;
-	struct cpufreq_frequency_table *entry;
-	unsigned int cpu, requested, frequency, minimum;
+	unsigned int cpu, requested, frequency, minimum, i;
 	char input[64], *cursor, *token;
 	int ret = -ENODEV;
 
@@ -302,10 +341,10 @@ static ssize_t cpu_limits_store(struct device *dev,
 			continue;
 		minimum = UINT_MAX;
 		frequency = 0;
-		cpufreq_for_each_valid_entry(entry, limit->policy->freq_table) {
-			minimum = min(minimum, entry->frequency);
-			if (entry->frequency <= requested)
-				frequency = max(frequency, entry->frequency);
+		for (i = 0; i < limit->nr_frequencies; i++) {
+			minimum = min(minimum, limit->frequencies[i]);
+			if (limit->frequencies[i] <= requested)
+				frequency = max(frequency, limit->frequencies[i]);
 		}
 		if (minimum == UINT_MAX) {
 			ret = -ENODEV;

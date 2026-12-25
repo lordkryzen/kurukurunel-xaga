@@ -6188,6 +6188,12 @@ void mtk_cam_stop_ctx(struct mtk_cam_ctx *ctx, struct media_entity *entity)
 	kthread_stop(ctx->sensor_worker_task);
 	ctx->sensor_worker_task = NULL;
 
+	/* Composer, frame-done, SV and sensor work can reference this pool.
+	 * Keep it alive until the existing stop path has drained them all.
+	 */
+	if (ctx->img_buf_pool.working_img_buf_size > 0)
+		mtk_cam_img_working_buf_pool_release(ctx);
+
 	for (i = 0 ; i < ctx->used_sv_num ; i++) {
 		for (j = 0 ; j < cam->max_stream_num ; j++) {
 			if (ctx->sv_pipe[i]->id == cam->ctxs[j].stream_id) {
@@ -6873,9 +6879,6 @@ int mtk_cam_ctx_stream_off(struct mtk_cam_ctx *ctx)
 			return -EPERM;
 		}
 	}
-
-	if (ctx->img_buf_pool.working_img_buf_size > 0)
-		mtk_cam_img_working_buf_pool_release(ctx);
 
 	mtk_camsys_ctrl_stop(ctx);
 

@@ -19,7 +19,7 @@ int mdla_init(struct apusys_core_info *info);
 void mdla_exit(void);
 int vpu_init(struct apusys_core_info *info);
 void vpu_exit(void);
-int mvpu_init(void);
+int mvpu_init(struct apusys_core_info *info);
 void mvpu_exit(void);
 int mnoc_init(struct apusys_core_info *info);
 void mnoc_exit(void);
@@ -46,13 +46,6 @@ void apu_rproc_exit(void);
  * init function at other modulses
  * call init function in order at apusys.ko init stage
  */
-/* The native MVPU entry takes no arguments; retain its real prototype. */
-static int mvpu_core_init(struct apusys_core_info *info)
-{
-	(void)info;
-	return mvpu_init();
-}
-
 static int (*apusys_init_func[])(struct apusys_core_info *) = {
 	sw_logger_init,
 	hw_logger_init,
@@ -71,7 +64,7 @@ static int (*apusys_init_func[])(struct apusys_core_info *) = {
 #if IS_ENABLED(CONFIG_MTK_APUSYS_DEBUG)
 	debug_init,
 #endif
-	mvpu_core_init,
+	mvpu_init,
 	apu_rproc_init,
 };
 

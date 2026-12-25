@@ -412,6 +412,123 @@ void hf_device_unregister_manager_destroy(struct hf_device *device)
 }
 EXPORT_SYMBOL_GPL(hf_device_unregister_manager_destroy);
 
+/* Keep optional modern-client sampling state outside exported client layouts. */
+struct hf_downsample_state {
+	bool enabled;
+	u64 count;
+	u64 divisor;
+};
+
+struct hf_client_extensions {
+	bool compact;
+	struct hf_downsample_state sample[SENSOR_TYPE_SENSOR_MAX];
+};
+
+static struct hf_client_extensions *hf_extensions(struct hf_client *client)
+{
+	return (struct hf_client_extensions *)(client + 1);
+}
+
+static struct hf_downsample_state *hf_downsample(struct hf_client *client,
+		uint8_t sensor_type)
+{
+	return &hf_extensions(client)->sample[sensor_type];
+}
+
+/* Standard Android sensor numbers are unchanged. Match private types by
+ * semantic identity across the native SCP and modern client enums.
+ */
+static const struct { u8 native; u8 modern; } hf_private_types[] = {
+	{ 70, 55 }, /* SENSOR_TYPE_RGBW */
+	{ 71, 56 }, /* SENSOR_TYPE_GYRO_TEMPERATURE */
+	{ 72, 57 }, /* SENSOR_TYPE_SAR */
+	{ 73, 58 }, /* SENSOR_TYPE_OIS */
+	{ 74, 63 }, /* SENSOR_TYPE_FLICKER */
+	{ 75, 64 }, /* SENSOR_TYPE_GYRO_SECONDARY */
+	{ 76, 65 }, /* SENSOR_TYPE_PS_FACTORY_STRM */
+	{ 77, 66 }, /* SENSOR_TYPE_ALS_FACTORY_STRM */
+	{ 78, 67 }, /* SENSOR_TYPE_ELEVATOR_DETECT */
+	{ 79, 68 }, /* SENSOR_TYPE_FOD */
+	{ 80, 69 }, /* SENSOR_TYPE_AOD */
+	{ 81, 70 }, /* SENSOR_TYPE_NONUI */
+	{ 82, 71 }, /* SENSOR_TYPE_LUX_B */
+	{ 83, 72 }, /* SENSOR_TYPE_FREE_FALL */
+	{ 84, 73 }, /* SENSOR_TYPE_LIGHT_SMD */
+	{ 85, 74 }, /* SENSOR_TYPE_SAR_ALGO */
+	{ 86, 75 }, /* SENSOR_TYPE_SAR_ALGO_1 */
+	{ 87, 76 }, /* SENSOR_TYPE_SAR_ALGO_2 */
+	{ 88, 77 }, /* SENSOR_TYPE_DBTAP */
+	{ 89, 78 }, /* SENSOR_TYPE_SAR_SECONDARY */
+	{ 90, 79 }, /* SENSOR_TYPE_ELLIPTIC_FUSION */
+	{ 91, 80 }, /* SENSOR_TYPE_FRONT_CCT */
+	{ 92, 81 }, /* SENSOR_TYPE_FRONT_CCT_FACTORY_STRM */
+	{ 93, 82 }, /* SENSOR_TYPE_BACK_CCT */
+	{ 94, 83 }, /* SENSOR_TYPE_BACK_CCT_FACTORY_STRM */
+	{ 95, 84 }, /* SENSOR_TYPE_FLICKER_REAR */
+	{ 96, 85 }, /* SENSOR_TYPE_RGBW_REAR */
+	{ 97, 86 }, /* SENSOR_TYPE_DUAL_CCT */
+	{ 98, 87 }, /* SENSOR_TYPE_TREADMILL */
+	{ 99, 88 }, /* SENSOR_TYPE_SMALL_MOVE */
+	{ 100, 90 }, /* SENSOR_TYPE_BACK_LUX_STRM */
+	{ 104, 91 }, /* SENSOR_TYPE_SCREEN_DOWN */
+	{ 101, 92 }, /* SENSOR_TYPE_POCKET */
+	{ 105, 95 }, /* SENSOR_TYPE_FLICKER_RAWDATA */
+};
+
+static u8 hf_sensor_to_native(struct hf_client *client, u8 type)
+{
+	unsigned int i;
+
+	if (!hf_extensions(client)->compact || type < 55)
+		return type;
+	for (i = 0; i < ARRAY_SIZE(hf_private_types); i++)
+		if (hf_private_types[i].modern == type)
+			return hf_private_types[i].native;
+	return U8_MAX;
+}
+
+static u8 hf_sensor_to_modern(struct hf_client *client, u8 type)
+{
+	unsigned int i;
+
+	if (!hf_extensions(client)->compact || type < 55)
+		return type;
+	for (i = 0; i < ARRAY_SIZE(hf_private_types); i++)
+		if (hf_private_types[i].native == type)
+			return hf_private_types[i].modern;
+	return U8_MAX;
+}
+
+static int hf_manager_report_data(struct hf_client *client,
+		struct hf_manager_event *event)
+{
+	struct hf_downsample_state *sample = hf_downsample(client, event->sensor_type);
+	s64 period, hardware_period;
+	u64 divisor = 1;
+	unsigned long flags;
+	int ret = 0;
+
+	spin_lock_irqsave(&client->request_lock, flags);
+	period = READ_ONCE(client->request[event->sensor_type].delay);
+	hardware_period = READ_ONCE(client->core->state[event->sensor_type].delay);
+	if (sample->enabled && period > 0 && hardware_period > 0)
+		divisor = max_t(u64, div64_u64(period, hardware_period), 1);
+	if (sample->divisor != divisor) {
+		sample->divisor = divisor;
+		sample->count = 0;
+	}
+	if (sample->enabled && sample->count + 1 < divisor) {
+		sample->count++;
+		goto out;
+	}
+	ret = hf_manager_report_event(client, event);
+	if (!ret)
+		sample->count = 0;
+out:
+	spin_unlock_irqrestore(&client->request_lock, flags);
+	return ret;
+}
+
 static int hf_manager_distinguish_event(struct hf_client *client,
 		struct hf_manager_event *event)
 {
@@ -425,7 +542,7 @@ static int hf_manager_distinguish_event(struct hf_client *client,
 		if (READ_ONCE(request->enable) &&
 				(event->timestamp >
 					atomic64_read(&request->start_time)))
-			err = hf_manager_report_event(client, event);
+			err = hf_manager_report_data(client, event);
 		break;
 	case FLUSH_ACTION:
 		/*
@@ -988,7 +1105,8 @@ struct hf_client *hf_client_create(void)
 	struct hf_client *client = NULL;
 	struct hf_client_fifo *hf_fifo = NULL;
 
-	client = kzalloc(sizeof(*client), GFP_KERNEL);
+	client = kzalloc(sizeof(*client) +
+		sizeof(struct hf_client_extensions), GFP_KERNEL);
 	if (!client)
 		goto err_out;
 
@@ -1204,6 +1322,9 @@ static ssize_t hf_manager_read(struct file *filp,
 			break;
 		while (read + sizeof(event) <= count &&
 				fetch_next(hf_fifo, &event)) {
+			event.sensor_type = hf_sensor_to_modern(client, event.sensor_type);
+			if (event.sensor_type == U8_MAX)
+				continue;
 			if (copy_to_user(buf + read, &event, sizeof(event)))
 				return -EFAULT;
 			read += sizeof(event);
@@ -1219,6 +1340,10 @@ static ssize_t hf_manager_write(struct file *filp,
 {
 	struct hf_manager_cmd cmd;
 	struct hf_client *client = filp->private_data;
+	unsigned long flags;
+	u8 action;
+	bool downsample;
+	int ret;
 
 	memset(&cmd, 0, sizeof(cmd));
 
@@ -1228,7 +1353,26 @@ static ssize_t hf_manager_write(struct file *filp,
 	if (copy_from_user(&cmd, buf, count))
 		return -EFAULT;
 
-	return hf_manager_drive_device(client, &cmd);
+	cmd.sensor_type = hf_sensor_to_native(client, cmd.sensor_type);
+	action = cmd.action & 0x0f;
+	downsample = !!(cmd.action & 0x10);
+	if ((cmd.action & 0xe0) ||
+	    (downsample && action != HF_MANAGER_SENSOR_ENABLE &&
+	     action != HF_MANAGER_SENSOR_DISABLE))
+		return -EINVAL;
+	cmd.action = action;
+	ret = hf_manager_drive_device(client, &cmd);
+	if (!ret && (action == HF_MANAGER_SENSOR_ENABLE ||
+		     action == HF_MANAGER_SENSOR_DISABLE)) {
+		struct hf_downsample_state *sample = hf_downsample(client, cmd.sensor_type);
+
+		spin_lock_irqsave(&client->request_lock, flags);
+		sample->enabled = downsample && action == HF_MANAGER_SENSOR_ENABLE;
+		sample->count = 0;
+		sample->divisor = 0;
+		spin_unlock_irqrestore(&client->request_lock, flags);
+	}
+	return ret;
 }
 
 static unsigned int hf_manager_poll(struct file *filp,
@@ -1262,18 +1406,53 @@ static long hf_manager_ioctl(struct file *filp,
 
 	memset(&packet, 0, sizeof(packet));
 
-	if (size != sizeof(struct ioctl_packet))
-		return -EINVAL;
-	if (copy_from_user(&packet, ubuf, sizeof(packet)))
+	/* Older clients use a 68-byte union for every request. New clients
+	 * use the same field offsets with an 8-byte status or 44-byte info
+	 * packet. Match the complete command before sharing the handlers.
+	 */
+	if (size != sizeof(packet)) {
+		switch (cmd) {
+		case _IOC(_IOC_READ | _IOC_WRITE, 'a', 1, 8):
+			cmd = HF_MANAGER_REQUEST_REGISTER_STATUS;
+			break;
+		case _IOC(_IOC_WRITE, 'a', 2, 8):
+			cmd = HF_MANAGER_REQUEST_BIAS_DATA;
+			break;
+		case _IOC(_IOC_WRITE, 'a', 3, 8):
+			cmd = HF_MANAGER_REQUEST_CALI_DATA;
+			break;
+		case _IOC(_IOC_WRITE, 'a', 4, 8):
+			cmd = HF_MANAGER_REQUEST_TEMP_DATA;
+			break;
+		case _IOC(_IOC_WRITE, 'a', 5, 8):
+			cmd = HF_MANAGER_REQUEST_TEST_DATA;
+			break;
+		case _IOC(_IOC_READ | _IOC_WRITE, 'a', 6, 44):
+			cmd = HF_MANAGER_REQUEST_SENSOR_INFO;
+			break;
+		case _IOC(_IOC_READ | _IOC_WRITE, 'a', 8, 8):
+			cmd = HF_MANAGER_REQUEST_READY_STATUS;
+			break;
+		default:
+			return -EINVAL;
+		}
+	}
+	if (copy_from_user(&packet, ubuf, size))
 		return -EFAULT;
-	sensor_type = packet.sensor_type;
+	if (size != sizeof(packet))
+		hf_extensions(client)->compact = true;
+	sensor_type = hf_sensor_to_native(client, packet.sensor_type);
+	if (sensor_type == U8_MAX && cmd == HF_MANAGER_REQUEST_REGISTER_STATUS) {
+		packet.status = false;
+		return copy_to_user(ubuf, &packet, size) ? -EFAULT : 0;
+	}
 	if (unlikely(sensor_type >= SENSOR_TYPE_SENSOR_MAX))
 		return -EINVAL;
 
 	switch (cmd) {
 	case HF_MANAGER_REQUEST_REGISTER_STATUS:
 		packet.status = test_bit(sensor_type, sensor_list_bitmap);
-		if (copy_to_user(ubuf, &packet, sizeof(packet)))
+		if (copy_to_user(ubuf, &packet, size))
 			return -EFAULT;
 		break;
 	case HF_MANAGER_REQUEST_BIAS_DATA:
@@ -1296,8 +1475,9 @@ static long hf_manager_ioctl(struct file *filp,
 			return -EINVAL;
 		if (sizeof(packet.byte) < sizeof(info))
 			return -EINVAL;
+		info.sensor_type = hf_sensor_to_modern(client, info.sensor_type);
 		memcpy(packet.byte, &info, sizeof(info));
-		if (copy_to_user(ubuf, &packet, sizeof(packet)))
+		if (copy_to_user(ubuf, &packet, size))
 			return -EFAULT;
 		break;
 	case HF_MANAGER_REQUEST_CUST_DATA:
@@ -1308,7 +1488,7 @@ static long hf_manager_ioctl(struct file *filp,
 		cust_cmd = (struct custom_cmd *)packet.byte;
 		if (hf_manager_custom_cmd(client, sensor_type, cust_cmd))
 			return -EINVAL;
-		if (copy_to_user(ubuf, &packet, sizeof(packet)))
+		if (copy_to_user(ubuf, &packet, size))
 			return -EFAULT;
 		break;
 	case HF_MANAGER_REQUEST_READY_STATUS:
@@ -1323,7 +1503,7 @@ static long hf_manager_ioctl(struct file *filp,
 			}
 		}
 		mutex_unlock(&client->core->device_lock);
-		if (copy_to_user(ubuf, &packet, sizeof(packet)))
+		if (copy_to_user(ubuf, &packet, size))
 			return -EFAULT;
 		break;
 	default:

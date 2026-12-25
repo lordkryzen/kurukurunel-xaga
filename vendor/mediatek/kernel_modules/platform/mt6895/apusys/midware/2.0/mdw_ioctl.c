@@ -8,6 +8,9 @@
 
 #include "mdw_ioctl.h"
 #include "mdw_cmn.h"
+#include "mdw_mem_v2.h"
+
+int mdw_mem_ioctl_v2(struct mdw_fpriv *mpriv, void *data);
 
 long mdw_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
@@ -32,6 +35,9 @@ long mdw_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	switch (cmd) {
 	case APU_MDW_IOCTL_HANDSHAKE:
 		ret = mdw_hs_ioctl(mpriv, kdata);
+		break;
+	case APU_MDW_IOCTL_MEM_V2:
+		ret = mdw_mem_ioctl_v2(mpriv, kdata);
 		break;
 	case APU_MDW_IOCTL_MEM:
 		ret = mdw_mem_ioctl(mpriv, kdata);

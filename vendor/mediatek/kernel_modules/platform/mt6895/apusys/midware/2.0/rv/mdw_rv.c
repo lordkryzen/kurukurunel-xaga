@@ -94,6 +94,11 @@ static void mdw_rv_late_deinit(struct mdw_device *mdev)
 
 static int mdw_rv_run_cmd(struct mdw_fpriv *mpriv, struct mdw_cmd *c)
 {
+	struct mdw_rv_dev *mrdev = mpriv->mdev->dev_specific;
+
+	/* This serializer implements the original RV command format only. */
+	if (mrdev->rv_version != 0)
+		return -EOPNOTSUPP;
 	return mdw_rv_dev_run_cmd(mpriv, c);
 }
 

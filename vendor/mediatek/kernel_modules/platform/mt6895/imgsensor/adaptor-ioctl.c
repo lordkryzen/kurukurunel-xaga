@@ -407,6 +407,31 @@ static int g_pclk_by_scenario(struct adaptor_ctx *ctx, void *arg)
 	return 0;
 }
 
+/* The newer query aligns its 64-bit clock after the scenario ID. */
+struct mtk_pclk_by_scenario_v2 {
+	__u32 scenario_id;
+	__u32 reserved;
+	__u64 pclk;
+};
+#define VIDIOC_MTK_G_PCLK_BY_SCENARIO_V2 \
+	_IOWR('M', BASE_VIDIOC_PRIVATE + 2, struct mtk_pclk_by_scenario_v2)
+
+static int g_pclk_by_scenario_v2(struct adaptor_ctx *ctx, void *arg)
+{
+	struct mtk_pclk_by_scenario_v2 *info = arg;
+	struct mtk_pclk_by_scenario native = { .scenario_id = info->scenario_id };
+	int ret;
+
+	static_assert(sizeof(struct mtk_pclk_by_scenario_v2) == 16);
+	static_assert(offsetof(struct mtk_pclk_by_scenario_v2, pclk) == 8);
+	ret = g_pclk_by_scenario(ctx, &native);
+	if (ret)
+		return ret;
+	info->reserved = 0;
+	info->pclk = native.pclk;
+	return 0;
+}
+
 static int g_llp_fll_by_scenario(struct adaptor_ctx *ctx, void *arg)
 {
 	struct mtk_llp_fll_by_scenario *info = arg;
@@ -1031,6 +1056,22 @@ static int g_sensor_info(struct adaptor_ctx *ctx, void *arg)
 	return 0;
 }
 
+static int g_sensor_info_v2(struct adaptor_ctx *ctx, void *arg)
+{
+	struct mtk_sensor_info_v2 *info = arg;
+	int ret;
+
+	static_assert(sizeof(struct mtk_sensor_info) == 88);
+	static_assert(sizeof(struct mtk_sensor_info_v2) == 92);
+	memset(info, 0, sizeof(*info));
+	ret = g_sensor_info(ctx, &info->info);
+	if (ret)
+		return ret;
+
+	info->dts_idx = ctx->idx;
+	return 0;
+}
+
 static int g_exposure_margin_by_scenario(struct adaptor_ctx *ctx, void *arg)
 {
 	struct mtk_exp_margin *exp_margin = arg;
@@ -1369,6 +1410,7 @@ static const struct ioctl_entry ioctl_list[] = {
 	/* GET */
 	{VIDIOC_MTK_G_DEF_FPS_BY_SCENARIO, g_def_fps_by_scenario},
 	{VIDIOC_MTK_G_PCLK_BY_SCENARIO, g_pclk_by_scenario},
+	{VIDIOC_MTK_G_PCLK_BY_SCENARIO_V2, g_pclk_by_scenario_v2},
 	{VIDIOC_MTK_G_LLP_FLL_BY_SCENARIO, g_llp_fll_by_scenario},
 	{VIDIOC_MTK_G_GAIN_RANGE_BY_SCENARIO, g_gain_range_by_scenario},
 	{VIDIOC_MTK_G_MIN_SHUTTER_BY_SCENARIO, g_min_shutter_by_scenario},
@@ -1397,6 +1439,7 @@ static const struct ioctl_entry ioctl_list[] = {
 	{VIDIOC_MTK_G_AE_EFFECTIVE_FRAME_FOR_LE, g_ae_effective_frame_for_le},
 	{VIDIOC_MTK_G_SCENARIO_COMBO_INFO, g_scenario_combo_info},
 	{VIDIOC_MTK_G_SENSOR_INFO, g_sensor_info},
+	{VIDIOC_MTK_G_SENSOR_INFO_V2, g_sensor_info_v2},
 	{VIDIOC_MTK_G_EXPOSURE_MARGIN_BY_SCENARIO, g_exposure_margin_by_scenario},
 	{VIDIOC_MTK_G_SEAMLESS_SCENARIO, g_seamless_switch_scenario},
 	{VIDIOC_MTK_G_CUSTOM_READOUT_BY_SCENARIO, g_custom_readout},

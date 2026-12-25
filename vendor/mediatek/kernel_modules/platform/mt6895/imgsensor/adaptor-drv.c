@@ -288,12 +288,10 @@ static int set_sensor_mode(struct adaptor_ctx *ctx,
 		max = ctx->subctx.max_frame_length - mode->height;
 		__v4l2_ctrl_modify_range(ctx->vblank, min, max, 1, def);
 
-		/* max fps */
-		max = def = mode->max_framerate;
-		__v4l2_ctrl_modify_range(ctx->max_fps, 1, max, 1, def);
-
 		/* init sensor scenario setting */
 		control_sensor(ctx);
+
+		adaptor_update_max_fps(ctx, mode->max_framerate);
 	}
 
 	dev_dbg(ctx->dev, "select %dx%d@%d %dx%d px %d\n",

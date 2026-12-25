@@ -7714,26 +7714,24 @@ int usb_get_property(enum usb_property bp, int *val)
 
 EXPORT_SYMBOL(usb_get_property);
 
-int usb_set_property(enum usb_property bp,
-			    int val)
+int usb_set_property(enum usb_property bp, int val)
 {
 	struct mtk_charger *gm;
 	struct power_supply *psy;
+	int ret;
 
-	psy = power_supply_get_by_name("usb");
-	if (psy == NULL)
-		return -ENODEV;
-
-	gm = (struct mtk_charger *)power_supply_get_drvdata(psy);
-
-	if (usb_sysfs_field_tbl[bp].prop == bp)
-		usb_sysfs_field_tbl[bp].set(gm,
-			&usb_sysfs_field_tbl[bp], val);
-	else {
-		chr_err("%s usb bp:%d idx error\n", __func__, bp);
+	if ((unsigned int)bp >= ARRAY_SIZE(usb_sysfs_field_tbl))
+		return -EINVAL;
+	if (usb_sysfs_field_tbl[bp].prop != bp || !usb_sysfs_field_tbl[bp].set)
 		return -ENOTSUPP;
-	}
-	return 0;
+	psy = power_supply_get_by_name("usb");
+	if (!psy)
+		return -ENODEV;
+	gm = power_supply_get_drvdata(psy);
+	ret = gm ? usb_sysfs_field_tbl[bp].set(gm,
+			&usb_sysfs_field_tbl[bp], val) : -ENODEV;
+	power_supply_put(psy);
+	return ret;
 }
 EXPORT_SYMBOL(usb_set_property);
 

@@ -3,8 +3,11 @@
  * Copyright (c) 2020 MediaTek Inc.
  */
 
-#ifndef __MVPU_CMD_DATA_H__
-#define __MVPU_CMD_DATA_H__
+#ifndef __MVPU2_CMD_DATA_H__
+#define __MVPU2_CMD_DATA_H__
+
+#define MVPU_PE_NUM  64
+#define MVPU_DUP_BUF_SIZE  (2 * MVPU_PE_NUM)
 
 #define MVPU_REQUEST_NAME_SIZE 32
 #define MVPU_MPU_SEGMENT_NUMS  39
@@ -13,11 +16,31 @@
 #define MVPU_CMD_INFO_IDX       0
 #define MVPU_CMD_KREG_BASE_IDX  1
 
+#define MVPU_CMD_LITE_SIZE_0 0x12E
+#define MVPU_CMD_LITE_SIZE_1 0x14A
+
 #ifndef MVPU_SECURITY
 #define MVPU_SECURITY
 #endif
 
-typedef struct {
+#ifdef MVPU_SECURITY
+#define BUF_NUM_MASK     0x0000FFFF
+
+#define KERARG_NUM_MASK  0x3FFF0000
+#define KERARG_NUM_SHIFT 16
+
+#define SEC_LEVEL_MASK   0xC0000000
+#define SEC_LEVEL_SHIFT  30
+
+enum MVPU_SEC_LEVEL {
+	SEC_LVL_CHECK = 0,
+	SEC_LVL_CHECK_ALL = 1,
+	SEC_LVL_PROTECT = 2,
+	SEC_LVL_END,
+};
+#endif
+
+struct BundleHeader {
 	union {
 		unsigned int dwValue;
 		struct {
@@ -52,54 +75,6 @@ typedef struct {
 			unsigned int kreg_bundle_skip_dma_num : 4;
 		} s;
 	} reg_bundle_setting_3;
-} BundleHeader;
+};
 
-
-/* MVPU command structure*/
-struct mvpu_request {
-	BundleHeader header;
-	uint32_t algo_id;
-	char name[MVPU_REQUEST_NAME_SIZE];
-
-	/* driver info, exception etc */
-	uint32_t drv_info;
-	uint32_t drv_ret;
-
-	/* mpu setting */
-	uint16_t mpu_num;
-	uint32_t mpu_seg[MVPU_MPU_SEGMENT_NUMS];
-
-	/* debug mode			 */
-	/* 0x0	: debugger		 */
-	/* 0x1	: rv break debug */
-	/* 0x2	: safe mode for memory in-order */
-	uint16_t debug_mode;
-	/* debugger id when rv debug */
-	uint16_t debug_id;
-
-	/* PMU setting */
-	uint16_t pmu_mode;
-	uint16_t pmc_mode;
-	uint32_t pmu_buff;
-	uint32_t buff_size;
-
-#ifdef MVPU_SECURITY
-	uint32_t batch_name_hash;
-
-	uint32_t buf_num;
-	uint32_t rp_num;
-
-	uint64_t sec_chk_addr;
-	uint64_t sec_buf_size;
-	uint64_t mem_is_kernel;
-
-	uint64_t target_buf_old_base;
-	uint64_t target_buf_old_offset;
-	uint64_t target_buf_new_base;
-	uint64_t target_buf_new_offset;
-#endif
-} __attribute__ ((__packed__));
-
-typedef struct mvpu_request mvpu_request_t;
-
-#endif
+#endif /* __MVPU2_CMD_DATA_H__ */

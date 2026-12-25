@@ -236,12 +236,9 @@ ccflags-y += -I$(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusy
 apusys-objs += sw_logger/sw_logger.o
 
 # mvpu
-ccflags-y += -I$(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/mvpu/
-apusys-objs += mvpu/mvpu_driver.o
-apusys-objs += mvpu/mvpu_plat_device.o
-apusys-objs += mvpu/mvpu_ipi.o
-apusys-objs += mvpu/mvpu_sysfs.o
-apusys-objs += mvpu/mvpu_sec.o
+ccflags-y += -I$(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/mvpu/common
+ccflags-y += -I$(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/mvpu/platform/v2
+ccflags-y += -I$(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/mvpu/platform/v2/2.0
 
 # hw logger
 ccflags-y += -I$(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/hw_logger/
@@ -252,3 +249,14 @@ ccflags-y += -I$(srctree)/include/mediatek -I$(srctree)/include/mediatek/uapi
 subdir-ccflags-y += -include $(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/api_includes.h
 
 ccflags-y += -I$(srctree)/drivers/rpmsg
+
+apusys-objs += mvpu/common/mvpu_plat.o
+apusys-objs += mvpu/common/mvpu_sysfs.o
+apusys-objs += mvpu/common/mvpu_driver.o
+apusys-objs += mvpu/common/mvpu_config.o
+apusys-objs += mvpu/platform/v2/mvpu2_preempt.o
+apusys-objs += mvpu/platform/v2/2.0/mvpu20_valid.o
+apusys-objs += mvpu/platform/v2/2.0/mvpu20_sec.o
+apusys-objs += mvpu/platform/v2/2.0/mvpu20_ipi.o
+apusys-objs += mvpu/platform/v2/2.0/mvpu20_handler.o
+apusys-objs += mvpu/platform/v2/2.0/mvpu20_platdata.o

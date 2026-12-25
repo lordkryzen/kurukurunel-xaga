@@ -20,6 +20,9 @@ enum {
 	APUSYS_DEVICE_EDMA_LITE,
 	APUSYS_DEVICE_MVPU,
 	APUSYS_DEVICE_UP,
+	APUSYS_DEVICE_APS,
+	APUSYS_DEVICE_EXTERNAL,
+	APUSYS_DEVICE_TDLA,
 	APUSYS_DEVICE_LAST,
 	APUSYS_DEVICE_RT = 32,
 	APUSYS_DEVICE_SAMPLE_RT,
@@ -28,6 +31,7 @@ enum {
 	APUSYS_DEVICE_EDMA_LITE_RT,
 	APUSYS_DEVICE_MVPU_RT,
 	APUSYS_DEVICE_UP_RT,
+	APUSYS_DEVICE_APS_RT,
 
 	APUSYS_DEVICE_MAX = 64, //total support 64 different devices
 };
@@ -79,6 +83,7 @@ struct apusys_cmd_valid_handle {
 	void *session;
 	uint32_t num_cmdbufs;
 	struct apusys_cmdbuf *cmdbufs;
+	void *cmd;
 };
 
 struct apusys_cmd_handle {
@@ -167,5 +172,7 @@ uint64_t apusys_mem_query_iova(uint64_t kva);
 
 int apusys_mem_flush_kva(void *kva, uint32_t size);
 int apusys_mem_invalidate_kva(void *kva, uint32_t size);
+
+int apusys_mem_validate_by_cmd(void *session, void *cmd, uint64_t eva, uint32_t size);
 
 #endif

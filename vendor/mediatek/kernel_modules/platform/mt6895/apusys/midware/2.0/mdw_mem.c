@@ -13,9 +13,11 @@
 #include "apusys_device.h"
 #include "mdw_cmn.h"
 #include "mdw_mem.h"
+#include "mdw_mem_range.h"
 #include "mdw_mem_rsc.h"
 #include "mdw_trace.h"
 #include "mdw_mem_pool.h"
+#include "mdw_mem_v2.h"
 
 #define mdw_mem_show(m) \
 	mdw_mem_debug("mem(0x%llx/0x%llx/%d/0x%llx/%d/0x%llx/0x%x/0x%llx" \
@@ -464,6 +466,7 @@ static int mdw_mem_invoke_create(struct mdw_fpriv *mpriv, struct mdw_mem *m)
 	m_invoke->get = mdw_mem_invoke_get;
 	m_invoke->put = mdw_mem_invoke_put;
 	kref_init(&m_invoke->ref);
+	m_invoke->map_refs = 1;
 	list_add_tail(&m_invoke->u_node, &mpriv->invokes);
 	if (m->bind) {
 		ret = m->bind(mpriv, m);
@@ -523,6 +526,11 @@ int mdw_mem_map(struct mdw_fpriv *mpriv, struct mdw_mem *m)
 	m_invoke = mdw_mem_invoke_find(mpriv, m);
 	mdw_flw_debug("0x%llx\n", (uint64_t)m_invoke);
 	if (m_invoke) {
+		if (m_invoke->map_refs == U32_MAX) {
+			ret = -EOVERFLOW;
+			goto out;
+		}
+		m_invoke->map_refs++;
 		m_invoke->get(m_invoke);
 	} else {
 		ret = mdw_mem_invoke_create(mpriv, m);
@@ -547,13 +555,14 @@ int mdw_mem_unmap(struct mdw_fpriv *mpriv, struct mdw_mem *m)
 
 	mdw_mem_show(m);
 	m_invoke = mdw_mem_invoke_find(mpriv, m);
-	if (m_invoke == NULL) {
+	if (m_invoke == NULL || !m_invoke->map_refs) {
 		mdw_drv_warn("s(0x%llx) no invoke m(0x%llx)\n",
 			(uint64_t)mpriv, (uint64_t)m);
 		ret = -EINVAL;
 		goto out;
 	}
 
+	m_invoke->map_refs--;
 	m_invoke->put(m_invoke);
 
 out:
@@ -647,13 +656,14 @@ out:
 }
 
 static int mdw_mem_ioctl_map(struct mdw_fpriv *mpriv,
-	union mdw_mem_args *args)
+	union mdw_mem_args *args, uint64_t flags, bool checked)
 {
 	struct mdw_mem_in *in = (struct mdw_mem_in *)args;
 	struct mdw_mem *m = NULL;
 	struct dma_buf *dbuf = NULL;
 	int ret = -ENOMEM, handle = (int)in->map.handle;
 	uint32_t size = in->map.size;
+	bool created = false;
 
 	memset(args, 0, sizeof(*args));
 
@@ -663,6 +673,10 @@ static int mdw_mem_ioctl_map(struct mdw_fpriv *mpriv,
 		return -EINVAL;
 	}
 
+	if (checked && size > dbuf->size) {
+		dma_buf_put(dbuf);
+		return -EINVAL;
+	}
 	mutex_lock(&mpriv->mdev->mctl_mtx);
 	mutex_lock(&mpriv->mtx);
 
@@ -674,13 +688,30 @@ static int mdw_mem_ioctl_map(struct mdw_fpriv *mpriv,
 			mdw_drv_err("create mdw mem fail\n");
 			goto out;
 		} else {
+			created = true;
 			m->size = size;
 			m->dbuf = dbuf;
 			m->type = MDW_MEM_TYPE_MAIN;
+			m->flags = flags;
+			m->mdev = mdw_mem_rsc_get_dev(flags & F_MDW_MEM_HIGHADDR ?
+				APUSYS_MEMORY_DATA : APUSYS_MEMORY_CODE);
 		}
 	} else {
 		mdw_mem_put(mpriv, m);
 	}
+
+	if (checked && (size > dbuf->size ||
+	    (m->map && m->mdev != mdw_mem_rsc_get_dev(flags & F_MDW_MEM_HIGHADDR ?
+		APUSYS_MEMORY_DATA : APUSYS_MEMORY_CODE)))) {
+		ret = -EINVAL;
+		if (created)
+			mdw_mem_release(m, true);
+		m = NULL;
+		goto out;
+	}
+	if (checked && !m->map)
+		m->mdev = mdw_mem_rsc_get_dev(flags & F_MDW_MEM_HIGHADDR ?
+			APUSYS_MEMORY_DATA : APUSYS_MEMORY_CODE);
 
 	/* map apu va */
 	ret = mdw_mem_map(mpriv, m);
@@ -709,7 +740,7 @@ out:
 }
 
 static int mdw_mem_ioctl_unmap(struct mdw_fpriv *mpriv,
-	union mdw_mem_args *args)
+	union mdw_mem_args *args, uint64_t device_va)
 {
 	struct mdw_mem_in *in = (struct mdw_mem_in *)args;
 	struct mdw_mem *m = NULL;
@@ -726,6 +757,10 @@ static int mdw_mem_ioctl_unmap(struct mdw_fpriv *mpriv,
 		mdw_mem_put(mpriv, m);
 
 	mdw_mem_show(m);
+	if (device_va && device_va != m->device_va) {
+		ret = -EINVAL;
+		goto out;
+	}
 	ret = mdw_mem_unmap(mpriv, m);
 
 out:
@@ -749,11 +784,11 @@ int mdw_mem_ioctl(struct mdw_fpriv *mpriv, void *data)
 		break;
 
 	case MDW_MEM_IOCTL_MAP:
-		ret = mdw_mem_ioctl_map(mpriv, args);
+		ret = mdw_mem_ioctl_map(mpriv, args, 0, false);
 		break;
 
 	case MDW_MEM_IOCTL_UNMAP:
-		ret = mdw_mem_ioctl_unmap(mpriv, args);
+		ret = mdw_mem_ioctl_unmap(mpriv, args, 0);
 		break;
 
 	case MDW_MEM_IOCTL_FREE:
@@ -765,6 +800,39 @@ int mdw_mem_ioctl(struct mdw_fpriv *mpriv, void *data)
 		break;
 	}
 
+	return ret;
+}
+
+int mdw_mem_ioctl_v2(struct mdw_fpriv *mpriv, void *data)
+{
+	union mdw_mem_args_v2 *args = data;
+	union mdw_mem_args legacy;
+	uint64_t flags = args->in.map.flags;
+	uint64_t device_va = args->in.unmap.device_va;
+	uint32_t op = args->in.op;
+	int ret;
+
+	BUILD_BUG_ON(sizeof(*args) != 48);
+	BUILD_BUG_ON(sizeof(legacy) != 40);
+	ret = mdw_mem_v2_translate(args, &legacy);
+	if (ret)
+		return ret;
+	switch (op) {
+	case MDW_MEM_IOCTL_ALLOC:
+		ret = mdw_mem_ioctl_alloc(mpriv, &legacy);
+		break;
+	case MDW_MEM_IOCTL_MAP:
+		ret = mdw_mem_ioctl_map(mpriv, &legacy, flags, true);
+		break;
+	case MDW_MEM_IOCTL_UNMAP:
+		ret = mdw_mem_ioctl_unmap(mpriv, &legacy, device_va);
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	memset(args, 0, sizeof(*args));
+	if (!ret)
+		args->out = legacy.out;
 	return ret;
 }
 
@@ -919,3 +987,53 @@ uint64_t apusys_mem_query_iova(uint64_t kva)
 	return iova;
 }
 
+
+/* Command creation and destruction hold the session mutex. */
+void mdw_mem_release_cmd_maps(struct mdw_cmd *c)
+{
+	struct mdw_cmd_map_ref *ref, *next;
+
+	lockdep_assert_held(&c->mpriv->mtx);
+	list_for_each_entry_safe(ref, next, &c->validated_maps, node) {
+		list_del(&ref->node);
+		ref->invoke->put(ref->invoke);
+		kfree(ref);
+	}
+}
+
+int apusys_mem_validate_by_cmd(void *session, void *cmd, uint64_t eva, uint32_t size)
+{
+	struct mdw_fpriv *mpriv = session;
+	struct mdw_cmd *c = cmd;
+	struct mdw_mem_invoke *invoke;
+	struct mdw_cmd_map_ref *ref;
+	struct mdw_device *mdev;
+
+	if (!mpriv || !c || c->mpriv != mpriv)
+		return -EINVAL;
+	lockdep_assert_held(&mpriv->mtx);
+	list_for_each_entry(invoke, &mpriv->invokes, u_node) {
+		struct mdw_mem *m = invoke->m;
+
+		/* MVPU BUF_IO uses size 0 to validate and pin an address only. */
+		if (!invoke->map_refs || !m->map ||
+			!mdw_mem_range_contains(m->device_va, m->size, eva, size ? size : 1))
+			continue;
+		list_for_each_entry(ref, &c->validated_maps, node)
+			if (ref->invoke == invoke)
+				return 0;
+		ref = kzalloc(sizeof(*ref), GFP_KERNEL);
+		if (!ref)
+			return -ENOMEM;
+		invoke->get(invoke);
+		ref->invoke = invoke;
+		list_add_tail(&ref->node, &c->validated_maps);
+		return 0;
+	}
+	mdev = mpriv->mdev;
+	if (size && test_bit(MDW_MEM_TYPE_VLM, mdev->mem_mask) &&
+		mdw_mem_range_contains(mdev->minfos[MDW_MEM_TYPE_VLM].device_va,
+			mdev->minfos[MDW_MEM_TYPE_VLM].size, eva, size))
+		return 0;
+	return -EINVAL;
+}

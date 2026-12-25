@@ -4,11 +4,16 @@
  */
 
 #include "mdw_rv.h"
+#include "mdw_rv_exec_v2.h"
 #include "mdw_cmn.h"
 #include "mdw_mem_pool.h"
 #include "mdw_trace.h"
 
 #include "apu_ipi.h"
+
+static_assert(sizeof(struct mdw_rv_msg_cmd) == 76);
+static_assert(sizeof(struct mdw_rv_msg_sc) == 64);
+static_assert(sizeof(struct mdw_rv_msg_cb) == 12);
 
 #define MDW_IS_HIGHADDR(addr) ((addr & 0xffffffff00000000) ? true : false)
 
@@ -113,8 +118,10 @@ struct mdw_rv_cmd *mdw_rv_cmd_create(struct mdw_fpriv *mpriv,
 	cb_size = MDW_ALIGN(cb_size, MDW_DEFAULT_ALIGN);
 	cmdbuf_infos_ofs = cb_size;
 	cb_size += (c->num_cmdbufs * sizeof(struct mdw_rv_msg_cb));
+	cb_size = MDW_ALIGN(cb_size, MDW_DEFAULT_ALIGN);
 	exec_infos_ofs = cb_size;
-	cb_size += c->exec_infos->size;
+	cb_size += sizeof(struct mdw_rv_cmd_exec_info) +
+		c->num_subcmds * sizeof(struct mdw_rv_subcmd_exec_info);
 
 	/* allocate communicate buffer */
 	rc->cb = mdw_mem_pool_alloc(&mpriv->cmd_buf_pool, cb_size,
@@ -127,6 +134,7 @@ struct mdw_rv_cmd *mdw_rv_cmd_create(struct mdw_fpriv *mpriv,
 
 	/* assign cmd info */
 	rmc = (struct mdw_rv_msg_cmd *)rc->cb->vaddr;
+	memset(rmc, 0, cb_size);
 	rmc->session_id = (uint64_t)c->mpriv;
 	rmc->cmd_id = c->kid;
 	rmc->pid = (uint32_t)c->pid;
@@ -208,12 +216,15 @@ out:
 
 int mdw_rv_cmd_delete(struct mdw_rv_cmd *rc)
 {
-	struct mdw_cmd *c = rc->c;
+	int ret = 0;
+	struct mdw_cmd *c;
 	struct mdw_rv_msg_cmd *rmc = NULL;
-	struct mdw_fpriv *mpriv = c->mpriv;
+	struct mdw_fpriv *mpriv;
 
 	if (!rc)
 		return -EINVAL;
+	c = rc->c;
+	mpriv = c->mpriv;
 
 	mdw_rv_cmd_set_affinity(c, false);
 
@@ -226,29 +237,29 @@ int mdw_rv_cmd_delete(struct mdw_rv_cmd *rc)
 
 	/* copy exec infos */
 	rmc = (struct mdw_rv_msg_cmd *)rc->cb->vaddr;
-	if (rmc->exec_infos_offset + c->exec_infos->size != rc->cb->size) {
-		mdw_drv_warn("c(0x%llx/0x%llx/0x%llx) execinfos size(%u/%u) not matched\n",
-			c->uid, c->kid, c->rvid,
-			rmc->exec_infos_offset + c->exec_infos->size,
-			rc->cb->size);
-	} else {
-		memcpy(c->exec_infos->vaddr,
-			rc->cb->vaddr + rmc->exec_infos_offset,
-			c->exec_infos->size);
+	if (rmc->exec_infos_offset > rc->cb->size ||
+		mdw_rv_exec_copy_v2(c->exec_infos->vaddr, c->exec_infos->size,
+			(char *)rc->cb->vaddr + rmc->exec_infos_offset,
+			rc->cb->size - rmc->exec_infos_offset, c->num_subcmds)) {
+		mdw_drv_warn("c(0x%llx) invalid RV execution result layout\n", c->kid);
+		ret = -EINVAL;
 	}
 
 	mdw_mem_pool_free(rc->cb);
 	kfree(rc);
 	mutex_unlock(&mpriv->mtx);
 
-	return 0;
+	return ret;
 }
 
 void mdw_rv_cmd_done(struct mdw_rv_cmd *rc, int ret)
 {
 	struct mdw_cmd *c = rc->c;
+	int copy_ret;
 
 	/* delete rv cmd and complete */
-	mdw_rv_cmd_delete(rc);
+	copy_ret = mdw_rv_cmd_delete(rc);
+	if (!ret)
+		ret = copy_ret;
 	c->complete(c, ret);
 }

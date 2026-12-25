@@ -4880,6 +4880,16 @@ void mtk_camsys_ctrl_stop(struct mtk_cam_ctx *ctx)
 	struct mtk_camsys_sensor_ctrl *camsys_sensor_ctrl = &ctx->sensor_ctrl;
 	struct mtk_camsys_ctrl_state *state_entry, *state_entry_prev;
 
+	/* Hardware stream-off precedes this controller stop. Stop the timer
+	 * producer and drain every sensor request before unlinking its state,
+	 * as in the newer controller's stop/drain/release sequence.
+	 */
+	if (ctx->sensor) {
+		hrtimer_cancel(&camsys_sensor_ctrl->sensor_deadline_timer);
+		camsys_sensor_ctrl->sensorsetting_wq = NULL;
+	}
+	kthread_flush_worker(&ctx->sensor_worker);
+
 	spin_lock(&camsys_sensor_ctrl->camsys_state_lock);
 	list_for_each_entry_safe(state_entry, state_entry_prev,
 				 &camsys_sensor_ctrl->camsys_state_list,
@@ -4887,11 +4897,6 @@ void mtk_camsys_ctrl_stop(struct mtk_cam_ctx *ctx)
 		list_del(&state_entry->state_element);
 	}
 	spin_unlock(&camsys_sensor_ctrl->camsys_state_lock);
-	if (ctx->sensor) {
-		hrtimer_cancel(&camsys_sensor_ctrl->sensor_deadline_timer);
-		camsys_sensor_ctrl->sensorsetting_wq = NULL;
-	}
-	kthread_flush_work(&camsys_sensor_ctrl->work);
 	if (ctx->used_raw_num)
 		mtk_cam_event_eos(ctx->pipe);
 	dev_info(ctx->cam->dev, "[%s] ctx:%d/raw_dev:0x%x\n",

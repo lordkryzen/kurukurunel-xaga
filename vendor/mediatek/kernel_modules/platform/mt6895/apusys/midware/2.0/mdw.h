@@ -57,6 +57,7 @@ struct mdw_mem_map {
 };
 
 struct mdw_mem_invoke {
+	uint32_t map_refs;
 	struct list_head map_node; //to mdw_mem_map
 	struct list_head u_node; //to mpriv
 	struct kref ref;
@@ -255,7 +256,13 @@ struct mdw_fence {
 	spinlock_t lock;
 };
 
+struct mdw_cmd_map_ref {
+	struct list_head node;
+	struct mdw_mem_invoke *invoke;
+};
+
 struct mdw_cmd {
+	struct list_head validated_maps;
 	pid_t pid;
 	pid_t tgid;
 	uint64_t kid;
@@ -366,6 +373,8 @@ void mdw_dev_deinit(struct mdw_device *mdev);
 void mdw_dev_session_create(struct mdw_fpriv *mpriv);
 void mdw_dev_session_delete(struct mdw_fpriv *mpriv);
 int mdw_dev_validation(struct mdw_fpriv *mpriv, uint32_t dtype,
-	struct apusys_cmdbuf *cbs, uint32_t num);
+	struct mdw_cmd *c, 	struct apusys_cmdbuf *cbs, uint32_t num);
+
+void mdw_mem_release_cmd_maps(struct mdw_cmd *c);
 
 #endif

@@ -13,6 +13,62 @@
 #define ctrl_to_ctx(ctrl) \
 	container_of(ctrl->handler, struct adaptor_ctx, ctrls)
 
+/* New sensor UAPI moved its base by 0x50 and power to offset24.
+ * Preserve the native control ID for existing camera clients. */
+#define V4L2_CID_MTK_SENSOR_POWER_V2 \
+	(V4L2_CID_USER_MTK_CAM_BASE + 0x250 + 24)
+
+#define V4L2_CID_MTK_SENSOR_STATIC_PARAM_V2 (V4L2_CID_USER_MTK_CAM_BASE + 0x250 + 23)
+#define V4L2_CID_MTK_STAGGER_AE_CTRL_V2 (V4L2_CID_USER_MTK_CAM_BASE + 0x250 + 14)
+#define V4L2_CID_SEAMLESS_SCENARIOS_V2 (V4L2_CID_USER_MTK_CAM_BASE + 0x250 + 15)
+
+#define V4L2_CID_MTK_STAGGER_INFO_V2 (V4L2_CID_USER_MTK_CAM_BASE + 0x250 + 16)
+#define V4L2_CID_MTK_MAX_FPS_V2 (V4L2_CID_USER_MTK_CAM_BASE + 0x250 + 13)
+#define V4L2_CID_MTK_SENSOR_INIT_V2 (V4L2_CID_USER_MTK_CAM_BASE + 0x250 + 29)
+
+struct mtk_sensor_static_param_v2 {
+	__u32 scenario_id;
+	struct v4l2_fract interval;
+	__u32 vblank, hblank, pixelrate, cust_pixelrate;
+	__u32 grab_w;
+	__u32 grab_h;
+};
+
+struct mtk_hdr_exposure_v2 {
+	__u64 arr[IMGSENSOR_STAGGER_EXPOSURE_CNT];
+};
+
+struct mtk_hdr_ae_v2 {
+	struct mtk_hdr_exposure_v2 exposure;
+	struct mtk_hdr_gain gain;
+	struct mtk_hdr_exposure_v2 w_exposure;
+	struct mtk_hdr_gain w_gain;
+	__u32 actions;
+	__u32 subsample_tags;
+	int req_id;
+};
+
+/* Xaga sensors have no separate RGBW exposure/gain channel. */
+static int sdk36_ae_to_native(const struct mtk_hdr_ae_v2 *src,
+			    struct mtk_hdr_ae *dst)
+{
+	int i;
+
+	for (i = 0; i < IMGSENSOR_STAGGER_EXPOSURE_CNT; i++)
+		if (src->w_exposure.arr[i] || src->w_gain.arr[i])
+			return -EOPNOTSUPP;
+	for (i = 0; i < IMGSENSOR_STAGGER_EXPOSURE_CNT; i++)
+		if (src->exposure.arr[i] > U32_MAX)
+			return -ERANGE;
+	memset(dst, 0, sizeof(*dst));
+	for (i = 0; i < IMGSENSOR_STAGGER_EXPOSURE_CNT; i++)
+		dst->exposure.arr[i] = src->exposure.arr[i];
+	dst->gain = src->gain;
+	dst->actions = src->actions;
+	dst->subsample_tags = src->subsample_tags;
+	return 0;
+}
+
 #define sizeof_u32(__struct_name__) (sizeof(__struct_name__) / sizeof(u32))
 #define sizeof_u16(__struct_name__) (sizeof(__struct_name__) / sizeof(u16))
 
@@ -675,6 +731,7 @@ static int ext_ctrl(struct adaptor_ctx *ctx, struct v4l2_ctrl *ctrl, struct sens
 		ctrl->val = mode->cust_pixel_rate;
 		break;
 	case V4L2_CID_MTK_STAGGER_INFO:
+	case V4L2_CID_MTK_STAGGER_INFO_V2:
 	{
 		struct mtk_stagger_info *info = ctrl->p_new.p;
 
@@ -736,6 +793,36 @@ static int imgsensor_try_ctrl(struct v4l2_ctrl *ctrl)
 {
 	int ret = 0;
 	struct adaptor_ctx *ctx = ctrl_to_ctx(ctrl);
+
+	if (ctrl->id == V4L2_CID_MTK_SENSOR_STATIC_PARAM_V2) {
+		struct mtk_sensor_static_param_v2 *info = ctrl->p_new.p;
+		struct mtk_sensor_static_param old = { .scenario_id = info->scenario_id };
+		struct v4l2_ctrl native = *ctrl;
+		struct sensor_mode *mode;
+
+		static_assert(sizeof(*info) == 36);
+		if (info->scenario_id >= ctx->mode_cnt)
+			return -EINVAL;
+		mode = &ctx->mode[info->scenario_id];
+		if (!mode->max_framerate)
+			return -EINVAL;
+		native.id = V4L2_CID_MTK_SENSOR_STATIC_PARAM;
+		native.p_new.p = &old;
+		ret = imgsensor_try_ctrl(&native);
+		if (!ret) {
+			memset(info, 0, sizeof(*info));
+			info->scenario_id = old.scenario_id;
+			info->interval.numerator = 10;
+			info->interval.denominator = mode->max_framerate;
+			info->vblank = old.vblank;
+			info->hblank = old.hblank;
+			info->pixelrate = old.pixelrate;
+			info->cust_pixelrate = old.cust_pixelrate;
+			info->grab_w = mode->width;
+			info->grab_h = mode->height;
+		}
+		return ret;
+	}
 
 	switch (ctrl->id) {
 	case V4L2_CID_MAX_EXP_TIME:
@@ -823,7 +910,9 @@ static int imgsensor_control_power_get(struct adaptor_ctx *ctx,
 	return pm_runtime_get_if_in_use(ctx->dev);
 #else
 	/* The explicit native power control must also work while powered off. */
-	return ctrl->id == V4L2_CID_MTK_SENSOR_POWER || ctx->power_refcnt > 0;
+	return ctrl->id == V4L2_CID_MTK_SENSOR_POWER ||
+		ctrl->id == V4L2_CID_MTK_SENSOR_POWER_V2 ||
+		ctx->power_refcnt > 0;
 #endif
 }
 
@@ -850,6 +939,19 @@ static int imgsensor_set_ctrl(struct v4l2_ctrl *ctrl)
 	if (ret <= 0)
 		return ret;
 	ret = 0;
+
+	if (ctrl->id == V4L2_CID_MTK_STAGGER_AE_CTRL_V2) {
+		struct mtk_hdr_ae ae;
+		struct v4l2_ctrl native = *ctrl;
+
+		ret = sdk36_ae_to_native(ctrl->p_new.p, &ae);
+		if (ret)
+			goto out;
+		native.id = V4L2_CID_MTK_STAGGER_AE_CTRL;
+		native.p_new.p = &ae;
+		ret = s_ae_ctrl(&native);
+		goto out;
+	}
 
 	switch (ctrl->id) {
 	case V4L2_CID_VSYNC_NOTIFY:
@@ -1086,6 +1188,7 @@ static int imgsensor_set_ctrl(struct v4l2_ctrl *ctrl)
 		}
 		break;
 	case V4L2_CID_MTK_MAX_FPS:
+	case V4L2_CID_MTK_MAX_FPS_V2:
 		para.u64[0] = ctx->cur_mode->id;
 		para.u64[1] = ctrl->val;
 		subdrv_call(ctx, feature_control,
@@ -1094,6 +1197,7 @@ static int imgsensor_set_ctrl(struct v4l2_ctrl *ctrl)
 		notify_fsync_mgr_update_min_fl(ctx);
 		break;
 	case V4L2_CID_SEAMLESS_SCENARIOS:
+	case V4L2_CID_SEAMLESS_SCENARIOS_V2:
 		{
 			struct mtk_seamless_target_scenarios *info = ctrl->p_new.p;
 
@@ -1190,6 +1294,7 @@ static int imgsensor_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 #endif
 	case V4L2_CID_MTK_SENSOR_POWER:
+	case V4L2_CID_MTK_SENSOR_POWER_V2:
 		dev_dbg(dev, "V4L2_CID_MTK_SENSOR_POWER val = %d\n", ctrl->val);
 		if (ctrl->val)
 			adaptor_hw_power_on(ctx);
@@ -1249,12 +1354,14 @@ static int imgsensor_set_ctrl(struct v4l2_ctrl *ctrl)
 		}
 		break;
 	case V4L2_CID_MTK_SENSOR_INIT:
+	case V4L2_CID_MTK_SENSOR_INIT_V2:
 		//dev_info(dev, "V4L2_CID_MTK_SENSOR_INIT val = %d\n", ctrl->val);
 		if (ctrl->val)
 			adaptor_sensor_init(ctx);
 		break;
 	}
 
+out:
 	imgsensor_control_power_put(ctx);
 
 	return ret;
@@ -1366,6 +1473,17 @@ static struct v4l2_ctrl_config cfg_ae_ctrl = {
 	.max = 0xffffffff,
 	.step = 1,
 	.dims = {sizeof_u32(struct mtk_hdr_ae)},
+};
+
+static struct v4l2_ctrl_config cfg_ae_ctrl_v2 = {
+	.ops = &ctrl_ops,
+	.id = V4L2_CID_MTK_STAGGER_AE_CTRL_V2,
+	.name = "ae_ctrl_v2",
+	.type = V4L2_CTRL_TYPE_U32,
+	.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
+	.max = 0xffffffff,
+	.step = 1,
+	.dims = {sizeof_u32(struct mtk_hdr_ae_v2)},
 };
 
 static struct v4l2_ctrl_config cfg_fd_ctrl = {
@@ -1506,6 +1624,31 @@ static const struct v4l2_ctrl_config cfg_max_fps = {
 	.step = 1,
 };
 
+/* A sensor mode change resets the hardware frame limit. Keep both ABI
+ * control ranges, defaults and cached values consistent with that mode.
+ * The caller holds the sensor control-handler lock.
+ */
+void adaptor_update_max_fps(struct adaptor_ctx *ctx, unsigned int fps)
+{
+	struct v4l2_ctrl *modern;
+
+	struct v4l2_ctrl *ctrl;
+
+	modern = NULL;
+	list_for_each_entry(ctrl, &ctx->ctrls.ctrls, node) {
+		if (ctrl->id == V4L2_CID_MTK_MAX_FPS_V2) {
+			modern = ctrl;
+			break;
+		}
+	}
+	__v4l2_ctrl_modify_range(ctx->max_fps, 1, fps, 1, fps);
+	if (modern)
+		__v4l2_ctrl_modify_range(modern, 1, fps, 1, fps);
+	__v4l2_ctrl_s_ctrl(ctx->max_fps, fps);
+	if (modern)
+		__v4l2_ctrl_s_ctrl(modern, fps);
+}
+
 static const struct v4l2_ctrl_config cfg_mtkcam_pixel_rate = {
 	.ops = &ctrl_ops,
 	.id = V4L2_CID_MTK_SENSOR_PIXEL_RATE,
@@ -1540,6 +1683,17 @@ static const struct v4l2_ctrl_config cfg_seamless_scenario = {
 	.ops = &ctrl_ops,
 	.id = V4L2_CID_SEAMLESS_SCENARIOS,
 	.name = "seamless scenario",
+	.type = V4L2_CTRL_TYPE_U32,
+	.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
+	.max = 0xffffffff,
+	.step = 1,
+	.dims = {sizeof_u32(struct mtk_seamless_target_scenarios)},
+};
+
+static const struct v4l2_ctrl_config cfg_seamless_scenario_v2 = {
+	.ops = &ctrl_ops,
+	.id = V4L2_CID_SEAMLESS_SCENARIOS_V2,
+	.name = "seamless scenario v2",
 	.type = V4L2_CTRL_TYPE_U32,
 	.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
 	.max = 0xffffffff,
@@ -1591,6 +1745,17 @@ static const struct v4l2_ctrl_config cfg_static_param = {
 	.dims = {sizeof_u32(struct mtk_sensor_static_param)},
 };
 
+static const struct v4l2_ctrl_config cfg_static_param_v2 = {
+	.ops = &ctrl_ops,
+	.id = V4L2_CID_MTK_SENSOR_STATIC_PARAM_V2,
+	.name = "static param v2",
+	.type = V4L2_CTRL_TYPE_U32,
+	.flags = V4L2_CTRL_FLAG_VOLATILE,
+	.max = 0xffff,
+	.step = 1,
+	.dims = {sizeof_u32(struct mtk_sensor_static_param_v2)},
+};
+
 static const struct v4l2_ctrl_config cfg_start_seamless_switch = {
 	.ops = &ctrl_ops,
 	.id = V4L2_CID_START_SEAMLESS_SWITCH,
@@ -1629,6 +1794,16 @@ static const struct v4l2_ctrl_config cfg_sensor_power = {
 	.ops = &ctrl_ops,
 	.id = V4L2_CID_MTK_SENSOR_POWER,
 	.name = "sensor_power",
+	.type = V4L2_CTRL_TYPE_BOOLEAN,
+	.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
+	.max = 1,
+	.step = 1,
+};
+
+static const struct v4l2_ctrl_config cfg_sensor_power_v2 = {
+	.ops = &ctrl_ops,
+	.id = V4L2_CID_MTK_SENSOR_POWER_V2,
+	.name = "sensor_power_v2",
 	.type = V4L2_CTRL_TYPE_BOOLEAN,
 	.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
 	.max = 1,
@@ -1746,6 +1921,7 @@ int adaptor_init_ctrls(struct adaptor_ctx *ctx)
 
 	/* ae ctrl */
 	ctx->hdr_ae_ctrl = v4l2_ctrl_new_custom(ctrl_hdlr, &cfg_ae_ctrl, NULL);
+	v4l2_ctrl_new_custom(ctrl_hdlr, &cfg_ae_ctrl_v2, NULL);
 
 	if (ctx->hdr_ae_ctrl)
 		ctx->hdr_ae_ctrl->flags |= V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
@@ -1898,6 +2074,9 @@ int adaptor_init_ctrls(struct adaptor_ctx *ctx)
 	cfg.max = max;
 	cfg.def = def;
 	ctx->max_fps = v4l2_ctrl_new_custom(&ctx->ctrls, &cfg, NULL);
+	cfg.id = V4L2_CID_MTK_MAX_FPS_V2;
+	cfg.name = "max_fps_v2";
+	v4l2_ctrl_new_custom(&ctx->ctrls, &cfg, NULL);
 
 	/* update fsync map id (cammux idx) */
 	ctx->fsync_map_id = v4l2_ctrl_new_custom(&ctx->ctrls,
@@ -1905,12 +2084,18 @@ int adaptor_init_ctrls(struct adaptor_ctx *ctx)
 
 	v4l2_ctrl_new_custom(&ctx->ctrls, &cfg_vsync_notify, NULL);
 	v4l2_ctrl_new_custom(&ctx->ctrls, &cfg_stagger_info, NULL);
+	cfg = cfg_stagger_info;
+	cfg.id = V4L2_CID_MTK_STAGGER_INFO_V2;
+	cfg.name = "stagger info v2";
+	v4l2_ctrl_new_custom(ctrl_hdlr, &cfg, NULL);
 	v4l2_ctrl_new_custom(&ctx->ctrls, &cfg_stagger_scenario, NULL);
 	v4l2_ctrl_new_custom(&ctx->ctrls, &cfg_stagger_max_exp_time, NULL);
 	v4l2_ctrl_new_custom(&ctx->ctrls, &cfg_start_seamless_switch, NULL);
 	v4l2_ctrl_new_custom(&ctx->ctrls, &cfg_static_param, NULL);
+	v4l2_ctrl_new_custom(&ctx->ctrls, &cfg_static_param_v2, NULL);
 
 	v4l2_ctrl_new_custom(&ctx->ctrls, &cfg_seamless_scenario, NULL);
+	v4l2_ctrl_new_custom(&ctx->ctrls, &cfg_seamless_scenario_v2, NULL);
 	v4l2_ctrl_new_custom(&ctx->ctrls, &cfg_fd_ctrl, NULL);
 	v4l2_ctrl_new_custom(&ctx->ctrls, &cfg_csi_param_ctrl, NULL);
 	v4l2_ctrl_new_custom(&ctx->ctrls, &cfg_test_pattern_data, NULL);
@@ -1920,10 +2105,15 @@ int adaptor_init_ctrls(struct adaptor_ctx *ctx)
 #endif
 
 	v4l2_ctrl_new_custom(ctrl_hdlr, &cfg_sensor_power, NULL);
+	v4l2_ctrl_new_custom(ctrl_hdlr, &cfg_sensor_power_v2, NULL);
 	v4l2_ctrl_new_custom(ctrl_hdlr, &cfg_mstream_mode, NULL);
 	v4l2_ctrl_new_custom(ctrl_hdlr, &cfg_n_1_mode, NULL);
 	v4l2_ctrl_new_custom(ctrl_hdlr, &cfg_sensor_reset, NULL);
 	v4l2_ctrl_new_custom(ctrl_hdlr, &cfg_sensor_init, NULL);
+	cfg = cfg_sensor_init;
+	cfg.id = V4L2_CID_MTK_SENSOR_INIT_V2;
+	cfg.name = "sensor_init_v2";
+	v4l2_ctrl_new_custom(ctrl_hdlr, &cfg, NULL);
 
 	if (ctrl_hdlr->error) {
 		ret = ctrl_hdlr->error;

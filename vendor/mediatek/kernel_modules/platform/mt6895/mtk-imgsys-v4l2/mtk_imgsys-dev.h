@@ -478,6 +478,8 @@ struct mtk_imgsys_request {
 	atomic_t callback_refs;
 	struct list_head dmabuf_leases;
 	int descriptor_error;
+	struct list_head frame_copies;
+	unsigned int frame_copy_count;
 };
 
 #ifdef BATCH_MODE_V3

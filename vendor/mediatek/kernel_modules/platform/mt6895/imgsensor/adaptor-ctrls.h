@@ -6,6 +6,8 @@
 
 int adaptor_init_ctrls(struct adaptor_ctx *ctx);
 
+void adaptor_update_max_fps(struct adaptor_ctx *ctx, unsigned int fps);
+
 void restore_ae_ctrl(struct adaptor_ctx *ctx);
 
 void adaptor_sensor_init(struct adaptor_ctx *ctx);

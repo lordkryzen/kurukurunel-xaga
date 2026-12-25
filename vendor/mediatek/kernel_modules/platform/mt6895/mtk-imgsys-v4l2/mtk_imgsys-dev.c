@@ -20,6 +20,7 @@
 #include <media/videobuf2-dma-contig.h>
 #include <media/v4l2-event.h>
 #include "mtk_imgsys-dev.h"
+#include "mtk_imgsys-frame-abi.h"
 #include "mtkdip.h"
 #include "mtk-img-ipi.h"
 #include "mtk_header_desc.h"
@@ -1306,6 +1307,8 @@ void mtk_imgsys_request_mappings_init(struct mtk_imgsys_request *req)
 	INIT_LIST_HEAD(&req->kva_leases);
 	INIT_LIST_HEAD(&req->iova_leases);
 	INIT_LIST_HEAD(&req->dmabuf_leases);
+	INIT_LIST_HEAD(&req->frame_copies);
+	req->frame_copy_count = 0;
 	req->descriptor_error = 0;
 }
 
@@ -1341,6 +1344,8 @@ void mtk_imgsys_request_mappings_release(struct mtk_imgsys_request *req)
 	LIST_HEAD(kvas);
 	LIST_HEAD(iovas);
 	LIST_HEAD(raws);
+	LIST_HEAD(frames);
+	struct mtk_imgsys_frame_copy *frame, *frame_next;
 
 	/* Release cache/DMA references outside the request lock. A request may
 	 * outlive vb2 cancellation while a driver/daemon completion holds it.
@@ -1350,6 +1355,8 @@ void mtk_imgsys_request_mappings_release(struct mtk_imgsys_request *req)
 	list_splice_init(&req->kva_leases, &kvas);
 	list_splice_init(&req->iova_leases, &iovas);
 	list_splice_init(&req->dmabuf_leases, &raws);
+	list_splice_init(&req->frame_copies, &frames);
+	req->frame_copy_count = 0;
 	mutex_unlock(&req->mapping_lock);
 	list_for_each_entry_safe(lease, next, &kvas, link) {
 		list_del(&lease->link);
@@ -1359,6 +1366,10 @@ void mtk_imgsys_request_mappings_release(struct mtk_imgsys_request *req)
 	list_for_each_entry_safe(iova, tmp, &iovas, request_link) {
 		list_del(&iova->request_link);
 		mtk_imgsys_iova_put(iova);
+	}
+	list_for_each_entry_safe(frame, frame_next, &frames, link) {
+		list_del(&frame->link);
+		kvfree(frame);
 	}
 	list_for_each_entry_safe(raw, raw_next, &raws, link) {
 		list_del(&raw->link);

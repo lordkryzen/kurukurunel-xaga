@@ -21,7 +21,7 @@
 #define GCE_REC_MAX_TILE_BLOCK      (40)
 #define GCE_REC_MAX_LABEL_COUNT     (2048)
 
-#define IMGSYS_ENG_MAX 10
+#define IMGSYS_ENG_MAX 11
 #define IMGSYS_QOS_MAX 56
 #define IMGSYS_SEC_THD 2
 #define IMGSYS_MAX_FPS 60
@@ -295,7 +295,7 @@ enum mtk_imgsys_event {
 	IMGSYS_CMDQ_EVENT_MAX
 };
 
-static struct imgsys_event_table imgsys_event[] = {
+static const struct imgsys_event_table imgsys_event_legacy[] = {
 	/*TRAW frame done*/
 	{IMGSYS_CMDQ_EVENT_IMG_TRAW0_CQ_THR_DONE_TRAW0_0, "traw_cq_thread0_frame_done"},
 	{IMGSYS_CMDQ_EVENT_IMG_TRAW0_CQ_THR_DONE_TRAW0_1, "traw_cq_thread1_frame_done"},

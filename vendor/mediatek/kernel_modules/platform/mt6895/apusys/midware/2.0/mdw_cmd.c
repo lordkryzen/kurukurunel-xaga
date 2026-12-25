@@ -11,6 +11,7 @@
 #include "mdw_cmn.h"
 #include "mdw_mem.h"
 #include "mdw_mem_pool.h"
+#include "mdw_cmd_v2.h"
 
 #define mdw_cmd_show(c, f) \
 	f("cmd(0x%llx/0x%llx/0x%llx/0x%llx)param(%u/%u/%u/%u/"\
@@ -166,7 +167,7 @@ static int mdw_cmd_get_cmdbufs(struct mdw_fpriv *mpriv, struct mdw_cmd *c)
 			acbs[j].size = ksubcmd->cmdbufs[j].size;
 		}
 
-		ret = mdw_dev_validation(mpriv, ksubcmd->info->type,
+		ret = mdw_dev_validation(mpriv, ksubcmd->info->type, c,
 			acbs, ksubcmd->info->num_cmdbufs);
 		kfree(acbs);
 		acbs = NULL;
@@ -445,7 +446,11 @@ static int mdw_cmd_sc_sanity_check(struct mdw_cmd *c)
 		if (c->subcmds[i].type >= MDW_DEV_MAX ||
 			c->subcmds[i].vlm_ctx_id >= MDW_SUBCMD_MAX ||
 			c->subcmds[i].boost > MDW_BOOST_MAX ||
-			c->subcmds[i].pack_id >= MDW_SUBCMD_MAX) {
+			c->subcmds[i].pack_id >= MDW_SUBCMD_MAX ||
+		c->subcmds[i].affinity || c->subcmds[i].trigger_type ||
+		c->subcmds[i].predecessors_num ||
+		c->subcmds[i].predecessors_start_idx || c->subcmds[i].pack_friends_num ||
+		c->subcmds[i].pack_friends_start_idx) {
 			mdw_drv_err("subcmd(%u) invalid (%u/%u/%u/%u)\n",
 				i, c->subcmds[i].type,
 				c->subcmds[i].vlm_ctx_id,
@@ -492,6 +497,7 @@ static void mdw_cmd_delete(struct mdw_cmd *c)
 
 	mutex_lock(&mpriv->mtx);
 	mdw_cmd_delete_infos(c->mpriv, c);
+	mdw_mem_release_cmd_maps(c);
 	list_del(&c->u_item);
 	mdw_cmd_mpriv_release(c->mpriv);
 	mutex_unlock(&mpriv->mtx);
@@ -601,7 +607,7 @@ static struct mdw_cmd *mdw_cmd_create(struct mdw_fpriv *mpriv,
 
 	mutex_lock(&mpriv->mtx);
 	/* check num subcmds maximum */
-	if (in->exec.num_subcmds > MDW_SUBCMD_MAX) {
+	if (!in->exec.num_subcmds || in->exec.num_subcmds > MDW_SUBCMD_MAX) {
 		mdw_drv_err("too much subcmds(%u)\n", in->exec.num_subcmds);
 		goto out;
 	}
@@ -611,6 +617,7 @@ static struct mdw_cmd *mdw_cmd_create(struct mdw_fpriv *mpriv,
 	if (!c)
 		goto out;
 
+	INIT_LIST_HEAD(&c->validated_maps);
 	c->mpriv = mpriv;
 
 	/* setup cmd info */
@@ -618,7 +625,7 @@ static struct mdw_cmd *mdw_cmd_create(struct mdw_fpriv *mpriv,
 	c->tgid = current->tgid;
 	c->kid = (uint64_t)c;
 	c->uid = in->exec.uid;
-	c->usr_id = in->exec.usr_id;
+	c->usr_id = in->id;
 	c->priority = in->exec.priority;
 	c->hardlimit = in->exec.hardlimit;
 	c->softlimit = in->exec.softlimit;
@@ -707,6 +714,7 @@ free_subcmds:
 put_execinfos:
 	mdw_mem_put(mpriv, c->exec_infos);
 free_cmd:
+	mdw_mem_release_cmd_maps(c);
 	kfree(c);
 	c = NULL;
 out:
@@ -721,6 +729,7 @@ static int mdw_cmd_ioctl_run(struct mdw_fpriv *mpriv, union mdw_cmd_args *args)
 	struct mdw_cmd *c = NULL;
 	struct sync_file *sync_file = NULL;
 	int ret = 0, fd = 0, wait_fd = 0;
+	uint64_t cmd_id;
 
 	/* get wait fd */
 	wait_fd = in->exec.fence;
@@ -731,6 +740,7 @@ static int mdw_cmd_ioctl_run(struct mdw_fpriv *mpriv, union mdw_cmd_args *args)
 		ret = -EINVAL;
 		goto out;
 	}
+	cmd_id = c->kid;
 	memset(args, 0, sizeof(*args));
 
 	/* get sync_file fd */
@@ -765,11 +775,14 @@ static int mdw_cmd_ioctl_run(struct mdw_fpriv *mpriv, union mdw_cmd_args *args)
 
 	/* assign fd */
 	fd_install(fd, sync_file->file);
+	args->out.exec.id = cmd_id;
 	args->out.exec.fence = fd;
 	mdw_flw_debug("async fd(%d)\n", fd);
 	goto out;
 
 put_file:
+	if (sync_file)
+		fput(sync_file->file);
 	put_unused_fd(fd);
 delete_cmd:
 	mdw_cmd_delete(c);
@@ -786,6 +799,9 @@ int mdw_cmd_ioctl(struct mdw_fpriv *mpriv, void *data)
 
 	switch (args->in.op) {
 	case MDW_CMD_IOCTL_RUN:
+		ret = mdw_cmd_v2_validate(args);
+		if (ret)
+			break;
 		ret = mdw_cmd_ioctl_run(mpriv, args);
 		break;
 

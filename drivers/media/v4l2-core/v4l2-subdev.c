@@ -8,6 +8,7 @@
  *	    Sakari Ailus <sakari.ailus@iki.fi>
  */
 
+#include <media/mtk-camera-legacy.h>
 #include <linux/export.h>
 #include <linux/ioctl.h>
 #include <linux/leds.h>
@@ -601,6 +602,54 @@ static bool subdev_legacy_requests(const struct v4l2_subdev *sd)
 		sd->v4l2_dev->mdev->preserve_legacy_request_fields;
 }
 
+/* SDK36 MediaTek clients carry the legacy pad format in an extended control.
+ * Limit this transport to media devices that opt into the legacy request ABI.
+ * video_usercopy has copied the control array, but its payload is still user
+ * memory. TRY formats belong to this file handle, just like SUBDEV_S_FMT.
+ */
+#define V4L2_CID_MTK_SUBDEV_S_FMT_COMPAT (V4L2_CID_USER_BASE + 0x15d1)
+
+static long subdev_mtk_ext_set_fmt(struct v4l2_subdev *sd,
+	struct v4l2_subdev_fh *fh, struct v4l2_ext_controls *ctrls,
+	bool ro_subdev)
+{
+	struct v4l2_ext_control *ctrl = ctrls->controls;
+	struct v4l2_subdev_format format;
+	struct v4l2_subdev_state *state;
+	int ret;
+
+	ctrls->error_idx = 0;
+	static_assert(sizeof(format) == 88);
+	if (ctrl->size != sizeof(format) ||
+	    (ctrls->which != V4L2_CTRL_WHICH_CUR_VAL &&
+	     ctrls->which != V4L2_CTRL_CLASS_USER))
+		return -EINVAL;
+	if (copy_from_user(&format, ctrl->ptr, sizeof(format)))
+		return -EFAULT;
+	if (format.which != V4L2_SUBDEV_FORMAT_TRY &&
+	    format.which != V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EINVAL;
+	if (format.pad >= sd->entity.num_pads)
+		return -EINVAL;
+	if (format.which == V4L2_SUBDEV_FORMAT_ACTIVE && ro_subdev)
+		return -EPERM;
+
+	state = format.which == V4L2_SUBDEV_FORMAT_TRY ? fh->state :
+		v4l2_subdev_get_unlocked_active_state(sd);
+	if (format.which == V4L2_SUBDEV_FORMAT_TRY && !state)
+		return -EINVAL;
+	if (state)
+		v4l2_subdev_lock_state(state);
+	ret = v4l2_subdev_legacy_set_fmt(sd, state, &format);
+	if (state)
+		v4l2_subdev_unlock_state(state);
+	if (ret)
+		return ret;
+	if (copy_to_user(ctrl->ptr, &format, sizeof(format)))
+		return -EFAULT;
+	return 0;
+}
+
 static long subdev_do_ioctl(struct file *file, unsigned int cmd, void *arg,
 			    struct v4l2_subdev_state *state)
 {
@@ -661,22 +710,41 @@ static long subdev_do_ioctl(struct file *file, unsigned int cmd, void *arg,
 		return v4l2_s_ctrl(vfh, vfh->ctrl_handler, arg);
 
 	case VIDIOC_G_EXT_CTRLS:
-		if (!vfh->ctrl_handler)
-			return -ENOTTY;
-		return v4l2_g_ext_ctrls(vfh->ctrl_handler,
-					vdev, sd->v4l2_dev->mdev, arg);
-
 	case VIDIOC_S_EXT_CTRLS:
-		if (!vfh->ctrl_handler)
-			return -ENOTTY;
-		return v4l2_s_ext_ctrls(vfh, vfh->ctrl_handler,
-					vdev, sd->v4l2_dev->mdev, arg);
+	case VIDIOC_TRY_EXT_CTRLS: {
+		struct v4l2_ext_controls *ctrls = arg;
+		bool embedded = subdev_legacy_requests(sd) &&
+			!client_supports_streams && ctrls->count == 1 &&
+			ctrls->controls[0].id == V4L2_CID_MTK_RAW_RESOURCE_LEGACY &&
+			ctrls->controls[0].size == sizeof(struct mtk_cam_resource_embedded);
 
-	case VIDIOC_TRY_EXT_CTRLS:
+		static_assert(sizeof(struct mtk_cam_resource_embedded) == 104);
+		if (cmd == VIDIOC_S_EXT_CTRLS && subdev_legacy_requests(sd) &&
+		    !client_supports_streams && ctrls->count == 1 &&
+		    ctrls->controls[0].id == V4L2_CID_MTK_SUBDEV_S_FMT_COMPAT)
+			return subdev_mtk_ext_set_fmt(sd, subdev_fh, ctrls,
+						    ro_subdev);
 		if (!vfh->ctrl_handler)
 			return -ENOTTY;
-		return v4l2_try_ext_ctrls(vfh->ctrl_handler,
-					  vdev, sd->v4l2_dev->mdev, arg);
+		/* video_usercopy owns this array; restore the public ID on every
+		 * return, including errors. Payload copying and locking remain in
+		 * the normal V4L2 control framework.
+		 */
+		if (embedded)
+			ctrls->controls[0].id = V4L2_CID_MTK_RAW_RESOURCE_EMBEDDED;
+		if (cmd == VIDIOC_G_EXT_CTRLS)
+			rval = v4l2_g_ext_ctrls(vfh->ctrl_handler, vdev,
+					      sd->v4l2_dev->mdev, ctrls);
+		else if (cmd == VIDIOC_S_EXT_CTRLS)
+			rval = v4l2_s_ext_ctrls(vfh, vfh->ctrl_handler, vdev,
+					      sd->v4l2_dev->mdev, ctrls);
+		else
+			rval = v4l2_try_ext_ctrls(vfh->ctrl_handler, vdev,
+						sd->v4l2_dev->mdev, ctrls);
+		if (embedded)
+			ctrls->controls[0].id = V4L2_CID_MTK_RAW_RESOURCE_LEGACY;
+		return rval;
+	}
 
 	case VIDIOC_DQEVENT:
 		if (!(sd->flags & V4L2_SUBDEV_FL_HAS_EVENTS))

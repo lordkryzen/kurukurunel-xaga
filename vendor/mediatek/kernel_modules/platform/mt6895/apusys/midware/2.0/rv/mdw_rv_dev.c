@@ -263,6 +263,9 @@ static int mdw_rv_callback(struct rpmsg_device *rpdev, void *data,
 	struct mdw_ipi_msg_sync *s_msg = NULL;
 	struct mdw_rv_dev *mrdev = (struct mdw_rv_dev *)priv;
 
+	if (!data || len != sizeof(*msg))
+		return -EINVAL;
+
 	mdw_drv_debug("callback msg(%d/0x%llx)\n", msg->id, msg->sync_id);
 
 	mutex_lock(&mrdev->msg_mtx);
@@ -284,7 +287,7 @@ static int mdw_rv_callback(struct rpmsg_device *rpdev, void *data,
 
 int mdw_rv_dev_set_param(struct mdw_rv_dev *mrdev, enum mdw_info_type type, uint32_t val)
 {
-	struct mdw_ipi_msg msg;
+	struct mdw_ipi_msg msg = {};
 	int ret = 0;
 
 	if (type == MDW_INFO_KLOG) {
@@ -310,7 +313,7 @@ out:
 int mdw_rv_dev_get_param(struct mdw_rv_dev *mrdev, enum mdw_info_type type, uint32_t *val)
 {
 	int ret = 0;
-	struct mdw_ipi_msg msg;
+	struct mdw_ipi_msg msg = {};
 
 	switch (type) {
 	case MDW_INFO_KLOG:
@@ -346,7 +349,7 @@ int mdw_rv_dev_get_param(struct mdw_rv_dev *mrdev, enum mdw_info_type type, uint
 
 static int mdw_rv_dev_handshake(struct mdw_rv_dev *mrdev)
 {
-	struct mdw_ipi_msg msg;
+	struct mdw_ipi_msg msg = {};
 	int ret = 0;
 	uint32_t type = 0;
 
@@ -356,6 +359,7 @@ static int mdw_rv_dev_handshake(struct mdw_rv_dev *mrdev)
 	msg.h.h_id = MDW_IPI_HANDSHAKE_BASIC_INFO;
 	msg.h.basic.stat_iova = mrdev->stat_iova;
 	msg.h.basic.stat_size = sizeof(struct mdw_stat);
+	mdw_drv_info("handshake stat_size(%zu)\n", sizeof(struct mdw_stat));
 	ret = mdw_rv_dev_send_sync(mrdev, &msg);
 	if (ret)
 		goto out;

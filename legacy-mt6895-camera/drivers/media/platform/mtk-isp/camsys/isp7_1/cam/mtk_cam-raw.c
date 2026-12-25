@@ -22,6 +22,7 @@
 
 #include <soc/mediatek/smi.h>
 
+#include <media/mtk-camera-legacy.h>
 #include "mtk_cam.h"
 #include "mtk_cam-feature.h"
 #include "mtk_cam-raw.h"
@@ -228,6 +229,10 @@ static bool mtk_raw_resource_calc(struct mtk_cam_device *cam,
 				  s64 pixel_rate, int res_plan,
 				  int in_w, int in_h, int *out_w, int *out_h);
 
+static int mtk_cam_raw_embedded_ctrl(struct v4l2_ctrl *ctrl, bool set);
+static void mtk_cam_raw_embedded_get(struct mtk_raw_pipeline *pipeline,
+				   struct mtk_cam_resource_embedded *wire);
+
 static int mtk_raw_get_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct mtk_cam_resource *user_res;
@@ -238,7 +243,9 @@ static int mtk_raw_get_ctrl(struct v4l2_ctrl *ctrl)
 	pipeline = mtk_cam_ctrl_handler_to_raw_pipeline(ctrl->handler);
 	dev = pipeline->raw->devs[pipeline->id];
 
-	if (ctrl->id == V4L2_CID_MTK_CAM_RAW_RESOURCE_CALC) {
+	if (ctrl->id == V4L2_CID_MTK_RAW_RESOURCE_EMBEDDED) {
+		mtk_cam_raw_embedded_get(pipeline, ctrl->p_new.p);
+	} else if (ctrl->id == V4L2_CID_MTK_CAM_RAW_RESOURCE_CALC) {
 		user_res = (struct mtk_cam_resource *)ctrl->p_new.p;
 		user_res->sensor_res = pipeline->user_res.sensor_res;
 		user_res->raw_res = pipeline->user_res.raw_res;
@@ -575,6 +582,102 @@ mtk_cam_raw_try_res_ctrl(struct mtk_raw_pipeline *pipeline,
 
 }
 
+/* The embedded ABI contains no user pointer. Translate fields explicitly;
+ * never pass an address of kernel memory through the legacy usercopy path.
+ */
+static void mtk_cam_raw_embedded_export(struct mtk_cam_resource_embedded *wire,
+				      const struct mtk_cam_resource *res)
+{
+	wire->sensor.driver_buffered_pixel_rate = res->sensor_res.driver_buffered_pixel_rate;
+	memcpy(&wire->raw, &res->raw_res, sizeof(res->raw_res));
+	wire->status = res->status;
+}
+
+static void mtk_cam_raw_embedded_get(struct mtk_raw_pipeline *pipeline,
+				   struct mtk_cam_resource_embedded *wire)
+{
+	const struct mtk_cam_resource *res = &pipeline->user_res;
+	const struct v4l2_mbus_framefmt *fmt = &pipeline->res_config.sink_fmt;
+
+	memset(wire, 0, sizeof(*wire));
+	wire->sensor.width = fmt->width;
+	wire->sensor.height = fmt->height;
+	wire->sensor.code = fmt->code;
+	wire->sensor.interval = res->sensor_res.interval;
+	wire->sensor.hblank = res->sensor_res.hblank;
+	wire->sensor.vblank = res->sensor_res.vblank;
+	wire->sensor.pixel_rate = res->sensor_res.pixel_rate;
+	wire->sensor.cust_pixel_rate = res->sensor_res.cust_pixel_rate;
+	wire->raw.hw_mode = pipeline->hw_mode;
+	mtk_cam_raw_embedded_export(wire, res);
+}
+
+static int mtk_cam_raw_embedded_ctrl(struct v4l2_ctrl *ctrl, bool set)
+{
+	struct mtk_cam_resource_embedded *wire = ctrl->p_new.p;
+	struct mtk_raw_pipeline *pipeline = mtk_cam_ctrl_handler_to_raw_pipeline(ctrl->handler);
+	struct mtk_cam_resource res = {};
+	struct mtk_cam_resource_config trial = {};
+	struct mtk_cam_resource_config *cfg = &trial;
+	struct v4l2_mbus_framefmt fmt = {};
+	int ret;
+
+	static_assert(sizeof(*wire) == 104);
+	static_assert(offsetof(struct mtk_cam_resource_embedded, sensor.pixel_rate) == 32);
+	static_assert(offsetof(struct mtk_cam_resource_embedded, raw) == 56);
+	static_assert(offsetof(struct mtk_cam_resource_embedded, raw.hw_mode) == 80);
+	static_assert(offsetof(struct mtk_cam_resource_embedded, status) == 96);
+	static_assert(sizeof(res.raw_res) == 24);
+	if (!wire->sensor.width || wire->sensor.width > 16384 ||
+	    !wire->sensor.height || wire->sensor.height > 16384 ||
+	    !wire->sensor.code || !wire->sensor.interval.numerator ||
+	    !wire->sensor.interval.denominator ||
+	    wire->sensor.interval.numerator > 1000000 ||
+	    wire->sensor.interval.denominator > 1000000 ||
+	    !wire->sensor.hblank || wire->sensor.hblank > 65535 ||
+	    !wire->sensor.vblank || wire->sensor.vblank > 65535 ||
+	    !wire->sensor.pixel_rate || wire->sensor.pixel_rate > U32_MAX ||
+	    wire->sensor.cust_pixel_rate > U32_MAX ||
+	    wire->raw.hw_mode < 0 || wire->raw.hw_mode > 2)
+		return -EINVAL;
+	/* Native hardware has no write-buffer sizing contract for these fields. */
+	if (wire->raw.img_wbuf_size || wire->raw.max_img_wbuf_size)
+		return -EOPNOTSUPP;
+	if (set && media_entity_is_streaming(&pipeline->subdev.entity))
+		return -EBUSY;
+
+	res.sensor_res.interval = wire->sensor.interval;
+	res.sensor_res.hblank = wire->sensor.hblank;
+	res.sensor_res.vblank = wire->sensor.vblank;
+	res.sensor_res.pixel_rate = wire->sensor.pixel_rate;
+	res.sensor_res.cust_pixel_rate = wire->sensor.cust_pixel_rate;
+	memcpy(&res.raw_res, &wire->raw, sizeof(res.raw_res));
+	ret = mtk_cam_raw_res_store(pipeline, &res);
+	if (ret)
+		return ret;
+	/* The planner indexes a strategy table and iterates physical engines. */
+	if (res.raw_res.strategy >= ARRAY_SIZE(raw_resource_strategy_plan) ||
+	    !res.raw_res.raw_min || res.raw_res.raw_min > res.raw_res.raw_max ||
+	    res.raw_res.raw_max > RAW_PIPELINE_NUM || res.raw_res.bin > BIN_ON)
+		return -EINVAL;
+	fmt.width = wire->sensor.width;
+	fmt.height = wire->sensor.height;
+	fmt.code = wire->sensor.code;
+	if (set)
+		cfg = &pipeline->res_config;
+	cfg->interval = res.sensor_res.interval;
+	cfg->sink_fmt = fmt;
+	ret = mtk_cam_raw_try_res_ctrl(pipeline, &res, cfg, &fmt);
+	if (ret)
+		return ret;
+	if (set) {
+		pipeline->user_res = res;
+		pipeline->hw_mode = wire->raw.hw_mode;
+	}
+	mtk_cam_raw_embedded_export(wire, &res);
+	return 0;
+}
+
 static int mtk_cam_raw_set_res_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct mtk_raw_pipeline *pipeline;
@@ -692,6 +795,8 @@ static int mtk_raw_try_ctrl(struct v4l2_ctrl *ctrl)
 	dev = pipeline->raw->devs[pipeline->id];
 
 	switch (ctrl->id) {
+	case V4L2_CID_MTK_RAW_RESOURCE_EMBEDDED:
+		return mtk_cam_raw_embedded_ctrl(ctrl, false);
 	case V4L2_CID_MTK_CAM_RAW_RESOURCE_CALC:
 		res_user = (struct mtk_cam_resource *)ctrl->p_new.p;
 		ret = mtk_cam_raw_res_store(pipeline, res_user);
@@ -759,6 +864,8 @@ static int mtk_raw_set_ctrl(struct v4l2_ctrl *ctrl)
 	dev = pipeline->raw->devs[pipeline->id];
 
 	switch (ctrl->id) {
+	case V4L2_CID_MTK_RAW_RESOURCE_EMBEDDED:
+		return mtk_cam_raw_embedded_ctrl(ctrl, true);
 	case V4L2_CID_MTK_CAM_RAW_RESOURCE_CALC:
 		/**
 		 * It also updates V4L2_CID_MTK_CAM_FEATURE and
@@ -1069,6 +1176,17 @@ static struct v4l2_ctrl_config cfg_res_ctrl = {
 	.max = 0xffffffff,
 	.step = 1,
 	.dims = {sizeof(struct mtk_cam_resource)},
+};
+
+static const struct v4l2_ctrl_config cfg_res_embedded = {
+	.ops = &cam_ctrl_ops,
+	.id = V4L2_CID_MTK_RAW_RESOURCE_EMBEDDED,
+	.name = "embedded resource ctrl",
+	.type = V4L2_CTRL_TYPE_U8,
+	.flags = V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
+	.max = 0xff,
+	.step = 1,
+	.dims = {sizeof(struct mtk_cam_resource_embedded)},
 };
 
 static struct v4l2_ctrl_config cfg_res_update = {
@@ -5710,6 +5828,8 @@ static void mtk_raw_pipeline_ctrl_setup(struct mtk_raw_pipeline *pipe)
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE |
 			V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
+
+	v4l2_ctrl_new_custom(ctrl_hdlr, &cfg_res_embedded, NULL);
 
 	/* TG flash ctrls */
 	ctrl = v4l2_ctrl_new_custom(ctrl_hdlr, &mtk_cam_tg_flash_enable, NULL);

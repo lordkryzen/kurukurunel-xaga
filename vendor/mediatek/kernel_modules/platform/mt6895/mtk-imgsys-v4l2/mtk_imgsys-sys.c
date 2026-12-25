@@ -16,6 +16,7 @@
  */
 
 #include <linux/device.h>
+#include <linux/module.h>
 #include <linux/freezer.h>
 #include <linux/pm_runtime.h>
 #include <linux/remoteproc.h>
@@ -24,6 +25,7 @@
 #include <linux/wait.h>
 #include <media/v4l2-event.h>
 #include "mtk_imgsys-dev.h"
+#include "mtk_imgsys-frame-abi.h"
 #include "mtk_imgsys-hw.h"
 #include "mtk-hcp.h"
 #include "mtk_imgsys-sys.h"
@@ -34,6 +36,26 @@
 #if MTK_CM4_SUPPORT
 #include <linux/remoteproc/mtk_scp.h>
 #endif
+
+static bool imgsys_modern_metadata;
+module_param_named(modern_metadata, imgsys_modern_metadata, bool, 0444);
+MODULE_PARM_DESC(modern_metadata, "Use completion records without req_sbuf_kva");
+
+bool mtk_imgsys_uses_modern_metadata(void)
+{
+	return imgsys_modern_metadata;
+}
+
+static void imgsys_frame_sync(struct swfrm_info_t *frame)
+{
+	if (imgsys_modern_metadata) {
+		struct mtk_imgsys_frame_copy *copy =
+			container_of(frame, struct mtk_imgsys_frame_copy, frame);
+		mtk_imgsys_frame_v2_sync(copy);
+		/* Status must precede the HCP completion notification. */
+		smp_wmb();
+	}
+}
 
 static int imgsys_timeout_idx;
 static struct info_list_t frm_info_list = {
@@ -457,7 +479,8 @@ static void mtk_imgsys_early_notify(struct mtk_imgsys_request *req,
 
 }
 
-static void mtk_imgsys_notify(struct mtk_imgsys_request *req, uint64_t frm_owner, int job_id)
+static bool mtk_imgsys_notify_internal(struct mtk_imgsys_request *req,
+	uint64_t frm_owner, int job_id, bool reject_uncomposed)
 {
 	struct mtk_imgsys_dev *imgsys_dev = req->imgsys_pipe->imgsys_dev;
 	struct mtk_imgsys_pipe *pipe = req->imgsys_pipe;
@@ -472,8 +495,17 @@ static void mtk_imgsys_notify(struct mtk_imgsys_request *req, uint64_t frm_owner
 	mutex_lock(&req->job_lock);
 	if (!req->job_owner || req->id != job_id) {
 		mutex_unlock(&req->job_lock);
-		return;
+		return false;
 	}
+	/* Reject only a request with no submitted work or other callback owner. */
+	if (reject_uncomposed) {
+		if (atomic_read(&req->swfrm_cnt) || atomic_read(&req->callback_refs) != 1) {
+			mutex_unlock(&req->job_lock);
+			return false;
+		}
+		iparam->state = FRAME_STATE_HW_TIMEOUT;
+	}
+
 	req->tstate.time_notifyStart = ktime_get_boottime_ns()/1000;
 
 	if (req->buffers_cancelled || !req->working_buf)
@@ -548,6 +580,37 @@ notify:
 		schedule_work(&pipe->drain_work);
 	/* Drop execution ownership last; callback/worker callers own a local pin. */
 	media_request_put(&req->req);
+	return true;
+}
+
+static void mtk_imgsys_notify(struct mtk_imgsys_request *req, uint64_t frm_owner,
+	int job_id)
+{
+	mtk_imgsys_notify_internal(req, frm_owner, job_id, false);
+}
+
+struct imgsys_rejected_work {
+	struct work_struct work;
+	struct mtk_imgsys_request *req;
+	struct mtk_imgsys_pipe *pipe;
+	int job_id;
+	struct img_sw_buffer reply;
+};
+
+static void imgsys_rejected_worker(struct work_struct *work)
+{
+	struct imgsys_rejected_work *rejected =
+		container_of(work, struct imgsys_rejected_work, work);
+
+	if (mtk_imgsys_notify_internal(rejected->req, 0, rejected->job_id, true)) {
+		/* Release the daemon record after returning this request as ERROR. */
+		imgsys_send(rejected->pipe->imgsys_dev->scp_pdev,
+			HCP_IMGSYS_DEQUE_DONE_ID, &rejected->reply,
+			sizeof(rejected->reply), rejected->req->tstate.req_fd, 0);
+		wake_up_interruptible(&frm_info_waitq);
+	}
+	mtk_imgsys_job_put(rejected->req, rejected->pipe);
+	kfree(rejected);
 }
 
 static void mtk_imgsys_fail_job(struct mtk_imgsys_request *req)
@@ -593,6 +656,7 @@ static void cmdq_cb_timeout_worker(struct work_struct *work)
 	if (frm_info) {
 		frm_info->fail_uinfo_idx = swork->fail_uinfo_idx;
 		frm_info->fail_isHWhang = swork->fail_isHWhang;
+		imgsys_frame_sync(frm_info);
 		dev_info(pipe->imgsys_dev->dev,
 			"%s:%s:req fd/no(%d/%d)frame_no(%d) tfnum(%d) fail idx/sidx(%d/%d) timeout_w(%d)\n",
 			__func__, (char *)(&(frm_info->frm_owner)), frm_info->request_fd,
@@ -733,6 +797,7 @@ static void cmdq_cb_done_worker(struct work_struct *work)
 
 	/* send to HCP after frame done & del node from list */
 	gwfrm_info = (struct swfrm_info_t *)gwork->req_sbuf_kva;
+	imgsys_frame_sync(gwfrm_info);
 	swbuf_data.offset = gwfrm_info->req_sbuf_goft;
 	imgsys_send(pipe->imgsys_dev->scp_pdev, HCP_IMGSYS_DEQUE_DONE_ID,
 		&swbuf_data, sizeof(struct img_sw_buffer),
@@ -1444,6 +1509,7 @@ static void imgsys_scp_handler(void *data, unsigned int len, void *priv)
 	struct mtk_imgsys_dev *imgsys_dev = (struct mtk_imgsys_dev *)priv;
 	struct img_sw_buffer *swbuf_data = NULL;
 	struct swfrm_info_t *swfrm_info = NULL;
+	struct mtk_imgsys_frame_copy *frame_copy = NULL;
 	struct gce_work *gwork;
 	int swfrm_cnt;
 	u64 time_local_reddonescpStart = 0;
@@ -1467,15 +1533,50 @@ static void imgsys_scp_handler(void *data, unsigned int len, void *priv)
 	swbuf_data = (struct img_sw_buffer *)data;
 	if (mtk_hcp_acquire_gce_region(imgsys_dev->scp_pdev, &gce_virt, &gce_size))
 		return;
-	if (!imgsys_gce_span(gce_size, swbuf_data->offset, sizeof(*swfrm_info),
-			     __alignof__(*swfrm_info)))
+	if (!imgsys_gce_span(gce_size, swbuf_data->offset,
+		imgsys_modern_metadata ? MTK_IMGSYS_FRAME_V2_SIZE : sizeof(*swfrm_info),
+		__alignof__(*swfrm_info)))
 		goto release_region;
-	swfrm_info = (void *)((char *)gce_virt + swbuf_data->offset);
-	if (imgsys_cmdq_validate_frame(swfrm_info, gce_virt, gce_size))
+	if (imgsys_modern_metadata) {
+		frame_copy = kvzalloc(sizeof(*frame_copy), GFP_KERNEL);
+		if (!frame_copy)
+			goto release_region;
+		frame_copy->wire = (char *)gce_virt + swbuf_data->offset;
+		swfrm_info = &frame_copy->frame;
+		if (mtk_imgsys_frame_v2_decode(swfrm_info, frame_copy->wire,
+				gce_size - swbuf_data->offset))
+			goto release_region;
+	} else {
+		swfrm_info = (void *)((char *)gce_virt + swbuf_data->offset);
+	}
+	if (imgsys_cmdq_validate_frame(swfrm_info, gce_virt, gce_size)) {
+		job_id = swfrm_info->handle;
+		pipe_id = mtk_imgsys_pipe_get_pipe_from_job_id(job_id);
+		pipe = mtk_imgsys_dev_get_pipe(imgsys_dev, pipe_id);
+		if (pipe) {
+			req = mtk_imgsys_job_get(pipe, job_id, (void *)swfrm_info->req_vaddr);
+			if (req) {
+				struct imgsys_rejected_work *rejected;
+
+				/* Resource return may wait for the HCP message thread. */
+				rejected = kzalloc(sizeof(*rejected), GFP_KERNEL);
+				if (rejected) {
+					rejected->req = req;
+					rejected->pipe = pipe;
+					rejected->job_id = job_id;
+					rejected->reply.offset = swbuf_data->offset;
+					INIT_WORK(&rejected->work, imgsys_rejected_worker);
+					queue_work(system_unbound_wq, &rejected->work);
+				} else {
+					mtk_imgsys_job_put(req, pipe);
+				}
+			}
+		}
 		goto release_region;
+	}
 
 	swfrm_info->req_sbuf_goft = swbuf_data->offset;
-	swfrm_info->req_sbuf_kva = gce_virt + (swbuf_data->offset);
+	swfrm_info->req_sbuf_kva = swfrm_info;
 
 #if MTK_CM4_SUPPORT == 0
 
@@ -1571,6 +1672,20 @@ static void imgsys_scp_handler(void *data, unsigned int len, void *priv)
 		mutex_unlock(&req->job_lock);
 		mtk_imgsys_job_put(req, pipe);
 		goto release_region;
+	}
+	if (frame_copy) {
+		mutex_lock(&req->mapping_lock);
+		if (req->frame_copy_count >= TIME_MAX) {
+			mutex_unlock(&req->mapping_lock);
+			mutex_unlock(&req->job_lock);
+			mtk_imgsys_job_put(req, pipe);
+			goto release_region;
+		}
+		list_add_tail(&frame_copy->link, &req->frame_copies);
+		req->frame_copy_count++;
+		mutex_unlock(&req->mapping_lock);
+		/* Request references held by runners/callbacks retain this copy. */
+		frame_copy = NULL;
 	}
 	IMGSYS_SYSTRACE_BEGIN("MWFrame:#%d MWReq:#%d ReqFd:%d owner:%s subfrm_idx:%d\n",
 			swfrm_info->frame_no, swfrm_info->request_no, req->tstate.req_fd,
@@ -1688,6 +1803,7 @@ static void imgsys_scp_handler(void *data, unsigned int len, void *priv)
 	return;
 
 release_region:
+	kvfree(frame_copy);
 	mtk_hcp_put_gce_buffer(imgsys_dev->scp_pdev);
 }
 

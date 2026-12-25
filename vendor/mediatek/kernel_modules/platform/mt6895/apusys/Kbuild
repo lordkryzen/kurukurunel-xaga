@@ -236,12 +236,9 @@ ccflags-y += -I$(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusy
 apusys-objs += sw_logger/sw_logger.o
 
 # mvpu
-ccflags-y += -I$(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/mvpu/
-apusys-objs += mvpu/mvpu_driver.o
-apusys-objs += mvpu/mvpu_plat_device.o
-apusys-objs += mvpu/mvpu_ipi.o
-apusys-objs += mvpu/mvpu_sysfs.o
-apusys-objs += mvpu/mvpu_sec.o
+ccflags-y += -I$(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/mvpu/common
+ccflags-y += -I$(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/mvpu/platform/v2
+ccflags-y += -I$(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/mvpu/platform/v2/2.0
 
 # hw logger
 ccflags-y += -I$(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/hw_logger/
@@ -286,11 +283,6 @@ CFLAGS_devapc/dapc.o += -DMT6895_APUSYS_RV_PLAT_DATA -DMT6983_APUSYS_RV_PLAT_DAT
 CFLAGS_devapc/dapc_cfg.o += -DMT6895_APUSYS_RV_PLAT_DATA -DMT6983_APUSYS_RV_PLAT_DATA -include $(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/api_includes.h
 CFLAGS_debug/apu_tp.o += -DMT6895_APUSYS_RV_PLAT_DATA -DMT6983_APUSYS_RV_PLAT_DATA -include $(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/api_includes.h
 CFLAGS_debug/apu_tags.o += -DMT6895_APUSYS_RV_PLAT_DATA -DMT6983_APUSYS_RV_PLAT_DATA -include $(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/api_includes.h
-CFLAGS_mvpu/mvpu_driver.o += -DMT6895_APUSYS_RV_PLAT_DATA -DMT6983_APUSYS_RV_PLAT_DATA -include $(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/api_includes.h
-CFLAGS_mvpu/mvpu_ipi.o += -DMT6895_APUSYS_RV_PLAT_DATA -DMT6983_APUSYS_RV_PLAT_DATA -include $(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/api_includes.h
-CFLAGS_mvpu/mvpu_sysfs.o += -DMT6895_APUSYS_RV_PLAT_DATA -DMT6983_APUSYS_RV_PLAT_DATA -include $(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/api_includes.h
-CFLAGS_mvpu/mvpu_sec.o += -DMT6895_APUSYS_RV_PLAT_DATA -DMT6983_APUSYS_RV_PLAT_DATA -include $(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/api_includes.h
-CFLAGS_mvpu/mvpu_plat_device.o += -DMT6895_APUSYS_RV_PLAT_DATA -DMT6983_APUSYS_RV_PLAT_DATA -include $(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/api_includes.h
 CFLAGS_hw_logger/hw_logger.o += -DMT6895_APUSYS_RV_PLAT_DATA -DMT6983_APUSYS_RV_PLAT_DATA -include $(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/api_includes.h
 CFLAGS_mnoc/1.5/utilities/mnoc_util.o += -DMT6895_APUSYS_RV_PLAT_DATA -DMT6983_APUSYS_RV_PLAT_DATA -include $(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/api_includes.h
 CFLAGS_mnoc/1.5/common/mnoc_qos.o += -DMT6895_APUSYS_RV_PLAT_DATA -DMT6983_APUSYS_RV_PLAT_DATA -include $(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/api_includes.h
@@ -430,3 +422,14 @@ CFLAGS_reviser/2.0/platform/v_1_0/reviser_hw_v1_0.o += -DMT6895_APUSYS_RV_PLAT_D
 CFLAGS_reviser/2.0/platform/v_1_0/reviser_reg_v1_0.o += -DMT6895_APUSYS_RV_PLAT_DATA -DMT6983_APUSYS_RV_PLAT_DATA -include $(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/api_includes.h
 CFLAGS_reviser/2.0/platform/v_rv/reviser_plat_vrv.o += -DMT6895_APUSYS_RV_PLAT_DATA -DMT6983_APUSYS_RV_PLAT_DATA -include $(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/api_includes.h
 CFLAGS_reviser/2.0/platform/v_rv/reviser_hw_vrv.o += -DMT6895_APUSYS_RV_PLAT_DATA -DMT6983_APUSYS_RV_PLAT_DATA -include $(XAGA_ROOT)/vendor/mediatek/kernel_modules/platform/mt6895/apusys/api_includes.h
+
+apusys-objs += mvpu/common/mvpu_plat.o
+apusys-objs += mvpu/common/mvpu_sysfs.o
+apusys-objs += mvpu/common/mvpu_driver.o
+apusys-objs += mvpu/common/mvpu_config.o
+apusys-objs += mvpu/platform/v2/mvpu2_preempt.o
+apusys-objs += mvpu/platform/v2/2.0/mvpu20_valid.o
+apusys-objs += mvpu/platform/v2/2.0/mvpu20_sec.o
+apusys-objs += mvpu/platform/v2/2.0/mvpu20_ipi.o
+apusys-objs += mvpu/platform/v2/2.0/mvpu20_handler.o
+apusys-objs += mvpu/platform/v2/2.0/mvpu20_platdata.o

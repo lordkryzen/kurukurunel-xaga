@@ -61,7 +61,7 @@ struct mdw_rv_msg_cmd {
 	uint32_t cmdbuf_infos_offset;
 	uint32_t adj_matrix_offset;
 	uint32_t exec_infos_offset;
-} __attribute__((__packed__));
+} __packed;
 
 struct mdw_rv_msg_sc {
 	/* params */
@@ -82,12 +82,13 @@ struct mdw_rv_msg_sc {
 	/* cmdbufs info */
 	uint32_t cmdbuf_start_idx;
 	uint32_t num_cmdbufs;
-} __attribute__((__packed__));
+} __packed;
 
 struct mdw_rv_msg_cb {
 	uint64_t device_va;
 	uint32_t size;
-} __attribute__((__packed__));
+} __packed;
+
 
 int mdw_rv_dev_init(struct mdw_device *mdev);
 void mdw_rv_dev_deinit(struct mdw_device *mdev);

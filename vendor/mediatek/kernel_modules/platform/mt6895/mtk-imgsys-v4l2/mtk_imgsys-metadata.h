@@ -5,6 +5,7 @@
 #include <linux/types.h>
 
 struct swfrm_info_t;
+bool mtk_imgsys_uses_modern_metadata(void);
 
 /* Subtraction avoids overflow; check before constructing a shared pointer. */
 static inline bool imgsys_gce_span(size_t size, u64 offset, size_t length,

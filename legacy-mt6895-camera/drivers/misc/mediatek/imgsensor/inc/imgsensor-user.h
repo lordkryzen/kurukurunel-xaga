@@ -241,6 +241,12 @@ struct mtk_sensor_info {
 	__u32 verticalFov;
 };
 
+/* Extended query keeps the original 88-byte sensor-info ABI available. */
+struct mtk_sensor_info_v2 {
+	struct mtk_sensor_info info;
+	__u32 dts_idx;
+};
+
 struct mtk_scenario_timing {
 	__u32 llp;
 	__u32 fll;
@@ -481,6 +487,9 @@ struct mtk_fine_integ_line {
 
 #define VIDIOC_MTK_G_SENSOR_INFO \
 	_IOR('M', BASE_VIDIOC_PRIVATE + 30, struct mtk_sensor_info)
+
+#define VIDIOC_MTK_G_SENSOR_INFO_V2 \
+	_IOR('M', BASE_VIDIOC_PRIVATE + 30, struct mtk_sensor_info_v2)
 
 #define VIDIOC_MTK_G_EXPOSURE_MARGIN_BY_SCENARIO \
 	_IOWR('M', BASE_VIDIOC_PRIVATE + 31, struct mtk_exp_margin)

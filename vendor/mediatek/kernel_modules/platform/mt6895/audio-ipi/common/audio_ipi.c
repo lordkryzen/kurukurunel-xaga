@@ -143,7 +143,8 @@ inline uint32_t msg_len_of_type(const uint8_t data_type)
 		msg_len = IPI_MSG_HEADER_SIZE;
 		break;
 	case AUDIO_IPI_PAYLOAD:
-		msg_len = MAX_IPI_MSG_BUF_SIZE;
+		/* The payload length is in the user message header. */
+		msg_len = IPI_MSG_HEADER_SIZE;
 		break;
 	case AUDIO_IPI_DMA:
 		msg_len = IPI_MSG_HEADER_SIZE + IPI_MSG_DMA_INFO_SIZE;
@@ -166,6 +167,7 @@ static int parsing_ipi_msg_from_user_space(
 	struct aud_data_t *wb_dram = NULL;
 
 	uint32_t msg_len = 0;
+	uint32_t user_msg_len;
 
 	uint32_t hal_data_size = 0;
 	void *copy_hal_data = NULL;
@@ -204,10 +206,23 @@ static int parsing_ipi_msg_from_user_space(
 		retval = -1;
 		goto parsing_exit;
 	}
-	msg_len = get_message_buf_size(&ipi_msg);
-	retval = check_msg_format(&ipi_msg, msg_len);
+	if (data_type == AUDIO_IPI_PAYLOAD &&
+	    (!ipi_msg.payload_size ||
+	     ipi_msg.payload_size > MAX_IPI_MSG_PAYLOAD_SIZE)) {
+		retval = -EMSGSIZE;
+		goto parsing_exit;
+	}
+	user_msg_len = get_message_buf_size(&ipi_msg);
+	retval = check_msg_format(&ipi_msg, user_msg_len);
 	if (retval != 0)
 		goto parsing_exit;
+	if (data_type == AUDIO_IPI_PAYLOAD &&
+	    copy_from_user(ipi_msg.payload,
+			   (u8 __user *)user_data_ptr + IPI_MSG_HEADER_SIZE,
+			   user_msg_len - IPI_MSG_HEADER_SIZE)) {
+		retval = -EFAULT;
+		goto parsing_exit;
+	}
 
 	ipi_dbg("task %d msg 0x%x", ipi_msg.task_scene, ipi_msg.msg_id);
 
@@ -318,9 +333,23 @@ static int parsing_ipi_msg_from_user_space(
 	if (data_type == AUDIO_IPI_DMA) /* clear sensitive addr info */
 		memset(&ipi_msg.dma_info, 0, IPI_MSG_DMA_INFO_SIZE);
 
-	retval = copy_to_user(user_data_ptr,
-			      &ipi_msg,
-			      sizeof(struct ipi_msg_t));
+	/*
+	 * The kernel and DSP can use a larger envelope than the userspace
+	 * caller. Use the request's wire length as the reply buffer limit.
+	 */
+	msg_len = user_msg_len;
+	if (data_type == AUDIO_IPI_PAYLOAD) {
+		if (ipi_msg.data_type == AUDIO_IPI_MSG_ONLY) {
+			msg_len = IPI_MSG_HEADER_SIZE;
+		} else if (ipi_msg.data_type != AUDIO_IPI_PAYLOAD ||
+			   ipi_msg.payload_size > user_msg_len - IPI_MSG_HEADER_SIZE) {
+			retval = -EMSGSIZE;
+			goto parsing_exit;
+		} else {
+			msg_len = IPI_MSG_HEADER_SIZE + ipi_msg.payload_size;
+		}
+	}
+	retval = copy_to_user(user_data_ptr, &ipi_msg, msg_len);
 	if (retval) {
 		pr_info("copy_to_user err, id = 0x%x", ipi_msg.msg_id);
 		retval = -EFAULT;

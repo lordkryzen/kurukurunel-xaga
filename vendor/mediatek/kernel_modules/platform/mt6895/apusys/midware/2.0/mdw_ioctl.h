@@ -158,6 +158,9 @@ union mdw_mem_args {
 
 enum mdw_cmd_ioctl_op {
 	MDW_CMD_IOCTL_RUN,
+	MDW_CMD_IOCTL_RUN_STALE,
+	MDW_CMD_IOCTL_DEL,
+	MDW_CMD_IOCTL_ENQ,
 };
 
 enum {
@@ -178,13 +181,16 @@ struct mdw_subcmd_exec_info {
 	uint32_t boost;
 	uint32_t tcm_usage;
 	int32_t ret;
+	uint32_t was_preempted;
+	uint32_t executed_core_bitmap;
+	uint32_t vsid;
 };
 
 struct mdw_cmd_exec_info {
 	uint64_t sc_rets;
 	int64_t ret;
 	uint64_t total_us;
-	uint64_t reserved;
+	uint64_t inference_id;
 };
 
 struct mdw_subcmd_cmdbuf {
@@ -209,24 +215,44 @@ struct mdw_subcmd_info {
 	uint32_t driver_time;
 	uint32_t ip_time;
 	uint32_t bw;
+	uint32_t affinity;
+	uint32_t trigger_type;
 
 	/* cmdbufs */
 	uint32_t num_cmdbufs;
 	uint64_t cmdbufs;
+	/* predecessors */
+	uint32_t predecessors_start_idx;
+	uint32_t predecessors_num;
+	/* pack friends */
+	uint32_t pack_friends_start_idx;
+	uint32_t pack_friends_num;
+};
+
+struct mdw_subcmd_link_v1 {
+	uint32_t producer_idx;
+	uint32_t consumer_idx;
+	uint32_t vid;
+	uint64_t va;
+	uint64_t x;
+	uint64_t y;
 };
 
 struct mdw_cmd_in {
-	uint32_t op; //enum mdw_cmd_ioctl_op
+	uint32_t op;
+	uint64_t reserved;
+	int64_t id;
 	union {
 		struct {
-			uint64_t usr_id;
 			uint64_t uid;
 			uint32_t priority;
 			uint32_t hardlimit;
 			uint32_t softlimit;
+			uint32_t fastmem_ms;
 			uint32_t power_save;
 			uint32_t power_plcy;
 			uint32_t power_dtime;
+			uint32_t power_etime;
 			uint32_t app_type;
 			uint32_t flags;
 			uint32_t num_subcmds;
@@ -234,6 +260,27 @@ struct mdw_cmd_in {
 			uint64_t adj_matrix;
 			uint64_t fence;
 			uint64_t exec_infos;
+			uint32_t num_links;
+			uint64_t links;
+			uint32_t inference_ms;
+			uint32_t tolerance_ms;
+			uint64_t is_dtime_set;
+			uint32_t u_pid;
+			uint32_t hse_num;
+			uint64_t function_bitmask; //bitmask
+			uint64_t auto_dvfs_target_time;
+
+			/* prev info */
+			uint64_t prev_exec_ms;
+			uint64_t prev_mem_transactions;
+			/* exec order */
+			uint64_t execute_orders;
+			uint64_t predecessors;
+			uint32_t predecessors_num;
+			uint64_t pack_friends;
+			uint32_t pack_friends_num;
+			uint64_t end_vertices;
+			uint32_t end_vertices_num;
 		} exec;
 	};
 };
@@ -243,6 +290,9 @@ struct mdw_cmd_out {
 		struct {
 			uint64_t id;
 			uint64_t fence;
+			uint64_t cmd_done_usr;
+			uint64_t ext_id;
+			uint64_t reserved;
 		} exec;
 	};
 };
